@@ -1,0 +1,4 @@
+interface:
+  display_name: "Web 开发"
+  short_description: "Implement and verify Web changes from repository facts"
+  default_prompt: "Use $develop-web to implement and verify this Web task."

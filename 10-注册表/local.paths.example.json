@@ -1,0 +1,8 @@
+{
+  "template.web-vben": "D:/templates/web-template-vben",
+  "template.app-uniapp": "D:/templates/uni-app-template",
+  "template.server-ruoyi": "D:/templates/server-template",
+  "project.example": "D:/projects/example",
+  "project.example.web": "D:/projects/example/web",
+  "project.example.server": "D:/projects/example/server"
+}

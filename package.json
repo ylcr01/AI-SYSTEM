@@ -1,0 +1,22 @@
+{
+  "name": "personal-ai-rd-os",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "轻量、注册表驱动的个人 AI 研发操作系统",
+  "scripts": {
+    "check": "node ./40-脚本/check-system.mjs",
+    "test": "node --test",
+    "registry:check": "node ./40-脚本/validate-registry.mjs",
+    "registry:manage": "node ./40-脚本/manage-registry.mjs",
+    "resolve": "node ./40-脚本/resolve-context.mjs",
+    "context": "node ./40-脚本/build-context.mjs",
+    "checks": "node ./40-脚本/run-checks.mjs",
+    "knowledge:index": "node ./40-脚本/maintain-knowledge.mjs --index",
+    "outcome:record": "node ./40-脚本/record-outcome.mjs",
+    "outcome:evaluate": "node ./40-脚本/evaluate-system.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

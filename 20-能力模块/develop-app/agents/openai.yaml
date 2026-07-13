@@ -1,0 +1,4 @@
+interface:
+  display_name: "App 开发"
+  short_description: "Implement and verify App changes across target platforms"
+  default_prompt: "Use $develop-app to implement and verify this App task."

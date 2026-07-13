@@ -14,7 +14,10 @@
     "checks": "node ./40-脚本/run-checks.mjs",
     "knowledge:index": "node ./40-脚本/maintain-knowledge.mjs --index",
     "outcome:record": "node ./40-脚本/record-outcome.mjs",
-    "outcome:evaluate": "node ./40-脚本/evaluate-system.mjs"
+    "outcome:evaluate": "node ./40-脚本/evaluate-system.mjs",
+    "observe:collect": "node ./40-脚本/collect-task-observability.mjs",
+    "observe:install": "node ./40-脚本/install-task-observer.mjs",
+    "observe:uninstall": "node ./40-脚本/install-task-observer.mjs --uninstall"
   },
   "engines": {
     "node": ">=20"

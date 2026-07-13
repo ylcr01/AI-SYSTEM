@@ -114,7 +114,12 @@ function checkRequiredFiles() {
     '40-脚本/maintain-knowledge.mjs',
     '40-脚本/record-outcome.mjs',
     '40-脚本/evaluate-system.mjs',
+    '40-脚本/lib/task-observability.mjs',
+    '40-脚本/collect-task-observability.mjs',
+    '40-脚本/task-observer-hook.mjs',
+    '40-脚本/install-task-observer.mjs',
     '70-文档/10-架构/00-外部代码注册表驱动架构.md',
+    '70-文档/20-流程/06-任务观测使用说明.md',
     '70-文档/40-实施/00-实施基线与验收计划.md'
   ];
   for (const relativePath of required) {

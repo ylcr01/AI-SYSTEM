@@ -77,6 +77,7 @@ function list() {
         id: module.id,
         role: module.role,
         templateId: module.templateId ?? null,
+        subpath: module.subpath ?? null,
         path: registry.localPaths[module.localPathKey] ?? null
       }))
     }))
@@ -88,7 +89,7 @@ function help() {
   list
   add-template --id <id> --role <role> --remote <git-remote> [--path <local-path>]
   add-project --id <id> [--path <project-parent>]
-  add-module --project <project-id> --id <module-id> --role <role> --remote <git-remote> [--path <git-root>] [--template <template-id>]
+  add-module --project <project-id> --id <module-id> --role <role> --remote <git-remote> [--path <module-path>] [--subpath <git-relative-subpath>] [--template <template-id>]
   bind-template --module <module-id> --template <template-id|none>
   set-enabled --kind <template|project> --id <id> --enabled <true|false>
   set-path --key <local-path-key> --path <local-path>
@@ -174,6 +175,9 @@ function addModule() {
     localPathKey,
     canonicalRemote: normalizeRemote(required('remote'))
   };
+  if (args.subpath) {
+    module.subpath = String(args.subpath).replaceAll('\\', '/');
+  }
   if (args.template && args.template !== 'none') {
     module.templateId = String(args.template);
   }

@@ -39,10 +39,40 @@ test('missing template reference fails validation', () => {
   assert.ok(result.errors.some((item) => item.location.endsWith('.templateId')));
 });
 
+test('invalid project module subpath fails validation', () => {
+  const registry = loadRegistry();
+  registry.projects.projects.push({
+    id: 'invalid-subpath',
+    enabled: true,
+    localPathKey: 'project.invalid-subpath',
+    entrypoints: { agents: 'AGENTS.md' },
+    modules: [
+      {
+        id: 'invalid-subpath-web',
+        role: 'web',
+        localPathKey: 'project.invalid-subpath.web',
+        canonicalRemote: 'example.com/example/monorepo',
+        subpath: '../web',
+        templateId: 'web-vben'
+      }
+    ]
+  });
+  const result = validateRegistry(registry);
+  assert.ok(result.errors.some((item) => item.location.endsWith('.subpath')));
+});
+
 test('registered external templates have no identity errors', () => {
-  const probes = probeRegistry(loadRegistry());
+  const probes = probeRegistry(loadRegistry()).filter((probe) => probe.type === 'template');
   assert.equal(probes.length, 3);
   assert.ok(probes.every((probe) => probe.errors.length === 0));
+});
+
+test('registered project subpath modules have no identity errors', () => {
+  const probes = probeRegistry(loadRegistry()).filter((probe) => probe.type === 'project-module');
+  const web = probes.find((probe) => probe.id === 'vehicle-reservation-web');
+  assert.equal(web.status, 'ready');
+  assert.equal(web.subpath, 'yudao-ui/yudao-ui-admin-vben');
+  assert.deepEqual(web.errors, []);
 });
 
 test('remote mismatch fails closed', () => {

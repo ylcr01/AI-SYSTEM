@@ -24,6 +24,22 @@ test('unregistered system root remains transient', () => {
   assert.equal(context.kind, 'transient');
 });
 
+test('registered monorepo subpath resolves only inside the module directory', () => {
+  const registry = loadRegistry();
+  const modulePath = registry.localPaths['project.vehicle-reservation.web'];
+  const projectPath = registry.localPaths['project.vehicle-reservation'];
+  const context = resolveContext({ cwd: modulePath, registry });
+  assert.equal(context.kind, 'project-module');
+  assert.equal(context.project.id, 'vehicle-reservation');
+  assert.equal(context.module.id, 'vehicle-reservation-web');
+  assert.equal(context.template.id, 'web-vben');
+  assert.equal(context.modulePath, modulePath);
+  assert.equal(publicContext(context).module.subpath, 'yudao-ui/yudao-ui-admin-vben');
+
+  const rootContext = resolveContext({ cwd: projectPath, registry });
+  assert.equal(rootContext.kind, 'transient');
+});
+
 test('multiple identity matches fail closed', () => {
   const registry = loadRegistry();
   const duplicate = structuredClone(registry.templates.templates[0]);

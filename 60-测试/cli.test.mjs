@@ -20,7 +20,7 @@ test('registry CLI probes external templates', () => {
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
   assert.equal(output.ok, true);
-  assert.equal(output.probes.length, 3);
+  assert.equal(output.probes.filter((probe) => probe.type === 'template').length, 3);
 });
 
 test('check planner does not execute commands by default', () => {
@@ -28,6 +28,20 @@ test('check planner does not execute commands by default', () => {
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
   assert.equal(output.mode, 'plan');
+});
+
+test('check planner uses a registered subpath module and its template checks', () => {
+  const localPaths = JSON.parse(fs.readFileSync(
+    path.join(SYSTEM_ROOT, '10-注册表', 'local.paths.json'),
+    'utf8'
+  ));
+  const modulePath = localPaths['project.vehicle-reservation.web'];
+  const result = run('run-checks.mjs', ['--cwd', modulePath]);
+  assert.equal(result.status, 0, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.equal(path.resolve(output.checkRoot), path.resolve(modulePath));
+  assert.equal(output.templateId, 'web-vben');
+  assert.ok(output.checks.some((check) => check.name === 'web-ele-typecheck'));
 });
 
 test('context builder routes template knowledge by intent', () => {
@@ -93,6 +107,8 @@ test('registry manager can add a project and template-bound module without touch
     'web',
     '--remote',
     'https://example.com/test/project-web.git',
+    '--subpath',
+    'apps/web',
     '--template',
     'web-vben'
   ]);
@@ -100,6 +116,7 @@ test('registry manager can add a project and template-bound module without touch
   const projects = JSON.parse(fs.readFileSync(path.join(registryRoot, 'projects.json'), 'utf8'));
   assert.equal(projects.projects[0].id, 'test-project');
   assert.equal(projects.projects[0].modules[0].id, 'test-project-web');
+  assert.equal(projects.projects[0].modules[0].subpath, 'apps/web');
   assert.equal(projects.projects[0].modules[0].templateId, 'web-vben');
 });
 

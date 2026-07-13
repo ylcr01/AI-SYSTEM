@@ -95,6 +95,27 @@ function validateRemote(value, location, errors) {
   }
 }
 
+function validateSubpath(value, location, errors) {
+  if (value === undefined) {
+    return;
+  }
+  if (typeof value !== 'string' || !value) {
+    addError(errors, location, 'subpath 必须是非空相对路径');
+    return;
+  }
+  if (
+    value.includes('\\')
+    || path.posix.isAbsolute(value)
+    || path.win32.isAbsolute(value)
+    || value === '.'
+    || value.endsWith('/')
+    || value.split('/').some((segment) => segment === '.' || segment === '..')
+    || path.posix.normalize(value) !== value
+  ) {
+    addError(errors, location, 'subpath 必须使用正斜杠且不能包含绝对路径、点段或多余分隔符');
+  }
+}
+
 export function validateRegistry(registry) {
   const errors = [];
   const warnings = [];
@@ -192,6 +213,7 @@ export function validateRegistry(registry) {
         addError(errors, moduleBase + '.localPathKey', '缺少模块路径键');
       }
       validateRemote(module.canonicalRemote, moduleBase + '.canonicalRemote', errors);
+      validateSubpath(module.subpath, moduleBase + '.subpath', errors);
       if (module.templateId && !templateIds.has(module.templateId)) {
         addError(errors, moduleBase + '.templateId', '引用不存在的模板 ' + module.templateId);
       }
@@ -218,7 +240,15 @@ export function validateRegistry(registry) {
   return { errors, warnings };
 }
 
-function inspectRepository(item, itemType, localPath, canonicalRemote, entrypoints, allowedRemotes = []) {
+function inspectRepository(
+  item,
+  itemType,
+  localPath,
+  canonicalRemote,
+  entrypoints,
+  allowedRemotes = [],
+  subpath = null
+) {
   const result = {
     type: itemType,
     id: item.id,
@@ -242,9 +272,22 @@ function inspectRepository(item, itemType, localPath, canonicalRemote, entrypoin
 
   const gitRoot = findGitRoot(localPath);
   result.gitRoot = gitRoot;
-  if (!gitRoot || normalizePath(gitRoot) !== normalizePath(localPath)) {
+  if (!gitRoot) {
     result.status = 'conflict';
     result.errors.push('登记路径不是独立 Git 根');
+    return result;
+  }
+  if (subpath) {
+    result.subpath = subpath;
+    const expectedPath = path.resolve(gitRoot, subpath);
+    if (normalizePath(expectedPath) !== normalizePath(localPath)) {
+      result.status = 'conflict';
+      result.errors.push('模块路径与 Git 根下的 subpath 不一致');
+      return result;
+    }
+  } else if (normalizePath(gitRoot) !== normalizePath(localPath)) {
+    result.status = 'conflict';
+    result.errors.push('登记路径不是独立 Git 根；仓库内模块必须登记 subpath');
     return result;
   }
 
@@ -257,7 +300,7 @@ function inspectRepository(item, itemType, localPath, canonicalRemote, entrypoin
   }
 
   for (const [name, relativePath] of Object.entries(entrypoints ?? {})) {
-    if (relativePath && !fs.existsSync(path.join(gitRoot, relativePath))) {
+    if (relativePath && !fs.existsSync(path.join(localPath, relativePath))) {
       result.warnings.push('缺少入口 ' + name + ': ' + relativePath);
     }
   }
@@ -310,7 +353,9 @@ export function probeRegistry(registry) {
         'project-module',
         registry.localPaths[module.localPathKey],
         module.canonicalRemote,
-        { agents: 'AGENTS.md' }
+        { agents: 'AGENTS.md' },
+        [],
+        module.subpath
       ));
     }
   }
@@ -324,6 +369,12 @@ function enabledTemplates(registry) {
 
 function enabledProjects(registry) {
   return registry.projects.projects.filter((project) => project.enabled);
+}
+
+function pathContains(parentPath, childPath) {
+  const parent = normalizePath(parentPath);
+  const child = normalizePath(childPath);
+  return child === parent || child.startsWith(parent + '/');
 }
 
 export function resolveContext(options = {}) {
@@ -351,8 +402,15 @@ export function resolveContext(options = {}) {
     for (const module of project.modules) {
       const localPath = registry.localPaths[module.localPathKey];
       const remoteMatch = remote && remote === normalizeRemote(module.canonicalRemote);
-      const pathMatch = localPath && pathIdentity === normalizePath(localPath);
-      if (remoteMatch || pathMatch) {
+      const pathMatch = localPath && (
+        module.subpath
+          ? pathContains(localPath, cwd)
+          : pathIdentity === normalizePath(localPath)
+      );
+      const identityMatch = module.subpath
+        ? remoteMatch && pathMatch
+        : remoteMatch || pathMatch;
+      if (identityMatch) {
         matches.push({ kind: 'project-module', project, module, localPath });
       }
     }
@@ -457,6 +515,7 @@ export function publicContext(context) {
       id: context.module.id,
       role: context.module.role,
       path: context.modulePath,
+      subpath: context.module.subpath ?? null,
       templateId: context.module.templateId ?? null
     };
   }

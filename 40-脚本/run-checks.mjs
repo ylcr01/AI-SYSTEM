@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from './lib/args.mjs';
-import { findGitRoot } from './lib/registry.mjs';
+import { findGitRoot, resolveContext } from './lib/registry.mjs';
 
 const args = parseArgs(process.argv.slice(2));
 const cwd = path.resolve(args.cwd ?? process.cwd());
-const gitRoot = findGitRoot(cwd) ?? cwd;
+let context;
+let gitRoot;
+let checkRoot;
 
 function readPackageScripts(root) {
   const filePath = path.join(root, 'package.json');
@@ -28,8 +30,7 @@ function readPackageScripts(root) {
   }));
 }
 
-function discoverChecks(root) {
-  const manifestPath = path.join(root, '.ai', 'manifest.json');
+function readManifestChecks(manifestPath) {
   if (fs.existsSync(manifestPath)) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     if (Array.isArray(manifest.checks)) {
@@ -38,6 +39,24 @@ function discoverChecks(root) {
         command: check.command,
         args: check.args ?? []
       }));
+    }
+  }
+  return null;
+}
+
+function discoverChecks(root) {
+  const projectChecks = readManifestChecks(path.join(root, '.ai', 'manifest.json'));
+  if (projectChecks) {
+    return projectChecks;
+  }
+
+  if (context.templatePath && context.template?.knowledge?.manifest) {
+    const templateChecks = readManifestChecks(path.join(
+      context.templatePath,
+      context.template.knowledge.manifest
+    ));
+    if (templateChecks) {
+      return templateChecks;
     }
   }
 
@@ -61,11 +80,16 @@ function discoverChecks(root) {
 }
 
 try {
-  const checks = discoverChecks(gitRoot);
+  context = resolveContext({ cwd });
+  gitRoot = context.gitRoot ?? findGitRoot(cwd) ?? cwd;
+  checkRoot = context.modulePath ?? gitRoot;
+  const checks = discoverChecks(checkRoot);
   if (!args.execute) {
     console.log(JSON.stringify({
       mode: 'plan',
       gitRoot,
+      checkRoot,
+      templateId: context.template?.id ?? null,
       checks,
       note: '添加 --execute 后才会运行外部仓库命令'
     }, null, 2));
@@ -75,7 +99,7 @@ try {
     for (const check of checks) {
       const startedAt = Date.now();
       const result = spawnSync(check.command, check.args, {
-        cwd: gitRoot,
+        cwd: checkRoot,
         encoding: 'utf8',
         windowsHide: true,
         timeout
@@ -94,7 +118,14 @@ try {
       }
     }
     const ok = results.length === checks.length && results.every((item) => item.status === 0 && !item.error);
-    console.log(JSON.stringify({ mode: 'execute', gitRoot, ok, results }, null, 2));
+    console.log(JSON.stringify({
+      mode: 'execute',
+      gitRoot,
+      checkRoot,
+      templateId: context.template?.id ?? null,
+      ok,
+      results
+    }, null, 2));
     if (!ok) {
       process.exitCode = 1;
     }

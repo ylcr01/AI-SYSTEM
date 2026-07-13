@@ -81,6 +81,11 @@
                 "canonicalRemote": {
                   "type": "string"
                 },
+                "subpath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)\\.\\.?(?:/|$))(?:[^/]|.+[^/])$"
+                },
                 "templateId": {
                   "type": "string"
                 }

@@ -21,11 +21,21 @@
 
     node ./40-脚本/build-context.mjs --cwd D:\path\to\project --intent "修复登录问题"
 
+会修改项目或模板的任务使用统一生命周期入口，它复用同一上下文解析实现：
+
+    node ./40-脚本/task-lifecycle.mjs start --cwd D:\path\to\project --intent "修复登录问题"
+
+    node ./40-脚本/task-lifecycle.mjs finish --task-id <task-id> --status completed --execute-checks --knowledge-decision none
+
 ## 评测自我升级
 
     node ./40-脚本/record-outcome.mjs --task-id task-001 --status completed --first-pass true --checks-passed 3 --checks-total 3 --knowledge-decision none
 
     node ./40-脚本/evaluate-system.mjs
+
+    node ./40-脚本/manage-evolution.mjs list
+
+完整的提案、cohort 评测、晋升和回滚流程见 `70-文档/20-流程/13-自适应演化闭环.md`。
 
 ## 观测 Codex 任务
 
@@ -46,6 +56,7 @@
 - 直接编辑 `templates.json`、`projects.json`、`local.paths.json` 完成添加、删除和替换：阅读操作手册第 3 节；命令只是安全快捷方式。
 - 查看注册表命令：运行 `node ./40-脚本/manage-registry.mjs --help`。
 - 判断当前是否已经形成闭环：阅读 `70-文档/10-架构/20-闭环流程与成熟度说明.md`。
+- 执行自适应提案、对照评测、晋升或回滚：阅读 `70-文档/20-流程/13-自适应演化闭环.md`。
 
 ## 目录
 
@@ -69,7 +80,7 @@
 - app-uniapp
 - server-ruoyi
 
-当前没有登记真实业务项目。新增项目时使用注册表管理命令登记项目父目录和各模块，并显式绑定兼容模板；登记不会复制、迁移或覆盖项目源码。
+真实项目和模块会持续变化，不在 README 固化数量。运行 `node ./40-脚本/check-system.mjs` 获取当前项目、模板和探测统计。新增项目时使用注册表管理命令登记项目父目录和各模块，并显式绑定兼容模板；登记不会复制、迁移或覆盖项目源码。
 
 ## 当前状态
 

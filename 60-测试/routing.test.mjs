@@ -32,3 +32,10 @@ test('system self-upgrade and template maintenance selects knowledge governance'
   });
   assert.deepEqual(skills.map((item) => item.name), ['knowledge']);
 });
+
+test('adaptive system evolution selects knowledge governance', () => {
+  const skills = selectSkills({
+    intent: '实施并验证自适应演化闭环 V1'
+  });
+  assert.deepEqual(skills.map((item) => item.name), ['knowledge']);
+});

@@ -1,6 +1,6 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from './lib/args.mjs';
+import { appendOutcome, createOutcomeRecord } from './lib/outcome.mjs';
 import { SYSTEM_ROOT } from './lib/registry.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -13,9 +13,9 @@ function required(name) {
   return String(value);
 }
 
-function booleanValue(name, fallback = false) {
+function optionalBooleanValue(name) {
   if (args[name] === undefined) {
-    return fallback;
+    return null;
   }
   if (!['true', 'false'].includes(String(args[name]))) {
     throw new Error('--' + name + ' 只能是 true 或 false');
@@ -23,9 +23,9 @@ function booleanValue(name, fallback = false) {
   return String(args[name]) === 'true';
 }
 
-function numberValue(name, fallback = 0) {
+function optionalNumberValue(name) {
   if (args[name] === undefined) {
-    return fallback;
+    return null;
   }
   const value = Number(args[name]);
   if (!Number.isFinite(value) || value < 0) {
@@ -44,62 +44,33 @@ function optionalString(name) {
 
 try {
   const status = required('status');
-  if (!['completed', 'failed', 'blocked', 'cancelled'].includes(status)) {
-    throw new Error('--status 值无效');
-  }
-  const checksPassed = numberValue('checks-passed');
-  const checksTotal = numberValue('checks-total');
-  if (checksPassed > checksTotal) {
-    throw new Error('checks-passed 不能大于 checks-total');
-  }
-  const knowledgeDecision = String(args['knowledge-decision'] ?? 'none');
-  if (!['none', 'pending', 'candidate', 'validated', 'promoted'].includes(knowledgeDecision)) {
-    throw new Error('--knowledge-decision 值无效');
-  }
-  const knowledgeScope = optionalString('knowledge-scope');
-  if (knowledgeScope && !['project', 'template', 'universal'].includes(knowledgeScope)) {
-    throw new Error('--knowledge-scope 值无效');
-  }
-  const knowledgeNote = optionalString('knowledge-note');
-  if (knowledgeDecision === 'pending' && !knowledgeNote) {
-    throw new Error('pending 需要 --knowledge-note 说明待确认内容');
-  }
-  if (['candidate', 'validated', 'promoted'].includes(knowledgeDecision)) {
-    if (!knowledgeScope) {
-      throw new Error(knowledgeDecision + ' 需要 --knowledge-scope');
-    }
-    if (status !== 'completed' || checksTotal === 0 || checksPassed !== checksTotal) {
-      throw new Error(knowledgeDecision + ' 需要任务完成且至少一项相关检查全部通过');
-    }
-  }
-  if (['validated', 'promoted'].includes(knowledgeDecision) && !knowledgeNote) {
-    throw new Error(knowledgeDecision + ' 需要 --knowledge-note 记录作用域证据');
-  }
-  const record = {
-    schemaVersion: 1,
+  const record = createOutcomeRecord({
     taskId: required('task-id'),
-    recordedAt: new Date().toISOString(),
     variant: String(args.variant ?? 'baseline'),
     status,
-    firstPass: booleanValue('first-pass'),
-    reworkCount: numberValue('rework'),
-    checksPassed,
-    checksTotal,
-    durationMs: numberValue('duration-ms'),
-    knowledgeFiles: numberValue('knowledge-files'),
-    templateExpected: booleanValue('template-expected'),
-    templateMatched: booleanValue('template-matched'),
-    userCorrections: numberValue('user-corrections'),
-    knowledge: {
-      decision: knowledgeDecision,
-      scope: knowledgeScope,
-      note: knowledgeNote
-    }
-  };
+    firstPass: optionalBooleanValue('first-pass'),
+    reworkCount: optionalNumberValue('rework'),
+    checksPassed: optionalNumberValue('checks-passed'),
+    checksTotal: optionalNumberValue('checks-total'),
+    durationMs: optionalNumberValue('duration-ms'),
+    knowledgeFiles: optionalNumberValue('knowledge-files'),
+    templateExpected: optionalBooleanValue('template-expected'),
+    templateMatched: optionalBooleanValue('template-matched'),
+    userCorrections: optionalNumberValue('user-corrections'),
+    knowledgeDecision: optionalString('knowledge-decision'),
+    knowledgeScope: optionalString('knowledge-scope'),
+    knowledgeNote: optionalString('knowledge-note'),
+    taskType: optionalString('task-type'),
+    projectId: optionalString('project-id'),
+    moduleId: optionalString('module-id'),
+    templateId: optionalString('template-id'),
+    risk: optionalString('risk'),
+    complexity: optionalString('complexity'),
+    proposalId: optionalString('proposal-id')
+  });
   const output = path.resolve(args.output ?? path.join(SYSTEM_ROOT, '80-运行状态', 'outcomes.jsonl'));
-  fs.mkdirSync(path.dirname(output), { recursive: true });
-  fs.appendFileSync(output, JSON.stringify(record) + '\n', 'utf8');
-  console.log(JSON.stringify({ ok: true, output, taskId: record.taskId }, null, 2));
+  const result = appendOutcome(output, record);
+  console.log(JSON.stringify({ ok: true, output, taskId: record.taskId, appended: result.appended }, null, 2));
 } catch (error) {
   console.error('任务结果记录失败: ' + error.message);
   process.exitCode = 1;

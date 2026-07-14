@@ -110,6 +110,8 @@ function checkRequiredFiles() {
     '40-脚本/manage-registry.mjs',
     '40-脚本/resolve-context.mjs',
     '40-脚本/build-context.mjs',
+    '40-脚本/task-lifecycle.mjs',
+    '40-脚本/manage-evolution.mjs',
     '40-脚本/run-checks.mjs',
     '40-脚本/maintain-knowledge.mjs',
     '40-脚本/record-outcome.mjs',
@@ -120,6 +122,7 @@ function checkRequiredFiles() {
     '40-脚本/install-task-observer.mjs',
     '70-文档/10-架构/00-外部代码注册表驱动架构.md',
     '70-文档/20-流程/06-任务观测使用说明.md',
+    '70-文档/20-流程/13-自适应演化闭环.md',
     '70-文档/40-实施/00-实施基线与验收计划.md'
   ];
   for (const relativePath of required) {
@@ -154,6 +157,27 @@ function checkIgnoreRules() {
   ]) {
     if (!gitignore.includes(required)) {
       error('.gitignore', '缺少忽略规则 ' + required);
+    }
+  }
+}
+
+function checkDynamicStatusStatements() {
+  const files = [
+    'README.md',
+    '70-文档/10-架构/00-外部代码注册表驱动架构.md',
+    '70-文档/10-架构/20-闭环流程与成熟度说明.md'
+  ];
+  const forbidden = [
+    '当前没有登记真实业务项目',
+    '真实项目：0',
+    '真实业务项目登记数仍为 0'
+  ];
+  for (const relativePath of files) {
+    const content = fs.readFileSync(path.join(SYSTEM_ROOT, relativePath), 'utf8');
+    for (const statement of forbidden) {
+      if (content.includes(statement)) {
+        error(relativePath, '动态注册表状态不能固化在文档中: ' + statement);
+      }
     }
   }
 }
@@ -215,6 +239,7 @@ function checkKnowledgeManifests(registry) {
 try {
   checkRequiredFiles();
   checkIgnoreRules();
+  checkDynamicStatusStatements();
   checkRepositoryWeight();
   const skillCount = checkSkills();
   const registry = loadRegistry();

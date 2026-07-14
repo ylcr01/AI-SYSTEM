@@ -11,6 +11,8 @@
     "registry:manage": "node ./40-脚本/manage-registry.mjs",
     "resolve": "node ./40-脚本/resolve-context.mjs",
     "context": "node ./40-脚本/build-context.mjs",
+    "task": "node ./40-脚本/task-lifecycle.mjs",
+    "evolve": "node ./40-脚本/manage-evolution.mjs",
     "checks": "node ./40-脚本/run-checks.mjs",
     "knowledge:index": "node ./40-脚本/maintain-knowledge.mjs --index",
     "outcome:record": "node ./40-脚本/record-outcome.mjs",

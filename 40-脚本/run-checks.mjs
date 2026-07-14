@@ -23,11 +23,16 @@ function readPackageScripts(root) {
       ? 'yarn'
       : 'npm';
   const preferred = ['typecheck', 'type-check', 'lint', 'test', 'build'];
-  return preferred.filter((name) => scripts[name]).map((name) => ({
-    name,
-    command: manager,
-    args: manager === 'npm' ? ['run', name] : [name]
-  }));
+  return preferred.filter((name) => scripts[name]).map((name) => {
+    const managerArgs = manager === 'npm' ? ['run', name] : [name];
+    return {
+      name,
+      command: process.platform === 'win32' ? process.env.ComSpec ?? 'cmd.exe' : manager,
+      args: process.platform === 'win32'
+        ? ['/d', '/s', '/c', [manager, ...managerArgs].join(' ')]
+        : managerArgs
+    };
+  });
 }
 
 function readManifestChecks(manifestPath) {

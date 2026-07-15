@@ -63,6 +63,27 @@
         "root": ".ai",
         "manifest": ".ai/manifest.json"
       }
+    },
+    {
+      "id": "app-uniapp-base",
+      "role": "app",
+      "enabled": true,
+      "repository": {
+        "canonicalRemote": "gitee.com/feige996/unibest",
+        "allowedRemotes": [
+          "gitee.com/feige996/unibest"
+        ]
+      },
+      "localPathKey": "template.app-uniapp-base",
+      "entrypoints": {
+        "agents": "AGENTS.md",
+        "manifest": "package.json"
+      },
+      "knowledge": {
+        "mode": "in-repo",
+        "root": ".ai",
+        "manifest": ".ai/manifest.json"
+      }
     }
   ]
 }

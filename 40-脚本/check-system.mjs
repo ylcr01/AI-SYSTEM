@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { existingFile } from './lib/context-builder.mjs';
+import { validateManifestChecks, validateManifestRoutes } from './lib/check-plan.mjs';
 import { loadRegistry, probeRegistry, SYSTEM_ROOT, validateRegistry } from './lib/registry.mjs';
 
 const errors = [];
@@ -11,6 +13,32 @@ function error(location, message) {
 
 function warning(location, message) {
   warnings.push({ location, message });
+}
+
+function pathContains(parentPath, childPath) {
+  const relative = path.relative(parentPath, childPath);
+  return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+function safeDirectory(base, relativePath, allowedRoot) {
+  if (!relativePath || path.isAbsolute(relativePath)) {
+    return null;
+  }
+  const root = path.resolve(base);
+  const boundary = path.resolve(root, allowedRoot);
+  const candidate = path.resolve(root, relativePath);
+  if (!pathContains(root, boundary) || !pathContains(boundary, candidate)) {
+    return null;
+  }
+  if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
+    return null;
+  }
+  const realRoot = fs.realpathSync(root);
+  const realBoundary = fs.realpathSync(boundary);
+  const realCandidate = fs.realpathSync(candidate);
+  return pathContains(realRoot, realBoundary) && pathContains(realBoundary, realCandidate)
+    ? candidate
+    : null;
 }
 
 function walk(root, options = {}) {
@@ -113,6 +141,9 @@ function checkRequiredFiles() {
     '40-脚本/task-lifecycle.mjs',
     '40-脚本/manage-evolution.mjs',
     '40-脚本/run-checks.mjs',
+    '40-脚本/lib/check-plan.mjs',
+    '40-脚本/lib/decision-gate.mjs',
+    '40-脚本/lib/knowledge-gate.mjs',
     '40-脚本/maintain-knowledge.mjs',
     '40-脚本/record-outcome.mjs',
     '40-脚本/evaluate-system.mjs',
@@ -120,9 +151,14 @@ function checkRequiredFiles() {
     '40-脚本/collect-task-observability.mjs',
     '40-脚本/task-observer-hook.mjs',
     '40-脚本/install-task-observer.mjs',
+    '50-检查规则/55-服务端模板基线检查.md',
+    '50-检查规则/75-移动端模板基线检查.md',
+    '50-检查规则/80-运维模板安全检查.md',
     '70-文档/10-架构/00-外部代码注册表驱动架构.md',
+    '70-文档/10-架构/30-多角色模板分层架构.md',
     '70-文档/20-流程/06-任务观测使用说明.md',
     '70-文档/20-流程/13-自适应演化闭环.md',
+    '70-文档/20-流程/14-变更决策与确认门禁.md',
     '70-文档/40-实施/00-实施基线与验收计划.md'
   ];
   for (const relativePath of required) {
@@ -192,8 +228,14 @@ function checkKnowledgeManifests(registry) {
     if (!templateRoot || !relativePath) {
       continue;
     }
-    const manifestPath = path.join(templateRoot, relativePath);
-    if (!fs.existsSync(manifestPath)) {
+    let manifestPath;
+    try {
+      manifestPath = existingFile(templateRoot, relativePath, template.knowledge.root);
+    } catch (caught) {
+      error('template:' + template.id, '知识 manifest 路径无效: ' + caught.message);
+      continue;
+    }
+    if (!manifestPath) {
       error('template:' + template.id, '缺少知识 manifest: ' + relativePath);
       continue;
     }
@@ -213,22 +255,36 @@ function checkKnowledgeManifests(registry) {
     for (const root of Object.values(manifest.knowledge ?? {})) {
       if (typeof root !== 'string' || !root.startsWith('.ai/')) {
         error('template:' + template.id, '知识目录必须位于 .ai/');
-      } else if (!fs.existsSync(path.join(templateRoot, root))) {
+      } else if (!safeDirectory(templateRoot, root, template.knowledge.root)) {
         error('template:' + template.id, '知识目录不存在: ' + root);
       }
     }
-    if (!Array.isArray(manifest.checks) || manifest.checks.length === 0) {
-      error('template:' + template.id, '知识 manifest 缺少检查命令');
-    } else if (manifest.checks.some((check) => !check.name || !check.command || !Array.isArray(check.args))) {
-      error('template:' + template.id, '知识 manifest 检查命令结构无效');
+    for (const issue of validateManifestChecks(manifest, {
+      role: template.role,
+      required: true,
+      checkRoot: templateRoot
+    })) {
+      error('template:' + template.id, '知识 manifest ' + issue.location + ': ' + issue.message);
     }
-    for (const route of manifest.routes ?? []) {
-      if (!route.id || !Array.isArray(route.keywords) || !Array.isArray(route.read)) {
-        error('template:' + template.id, '知识 manifest 路由结构无效');
+    for (const issue of validateManifestRoutes(manifest, { required: true })) {
+      error('template:' + template.id, '知识 manifest ' + issue.location + ': ' + issue.message);
+    }
+    for (const route of Array.isArray(manifest.routes) ? manifest.routes : []) {
+      if (!Array.isArray(route?.read)) {
         continue;
       }
       for (const relativePath of route.read) {
-        if (!fs.existsSync(path.join(templateRoot, relativePath))) {
+        if (typeof relativePath !== 'string' || !relativePath.trim()) {
+          continue;
+        }
+        let routeFile;
+        try {
+          routeFile = existingFile(templateRoot, relativePath, template.knowledge.root);
+        } catch (caught) {
+          error('template:' + template.id, '知识路由路径无效: ' + caught.message);
+          continue;
+        }
+        if (!routeFile) {
           error('template:' + template.id, '知识路由文件不存在: ' + relativePath);
         }
       }

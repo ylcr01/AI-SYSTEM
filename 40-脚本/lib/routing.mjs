@@ -11,12 +11,12 @@ const SKILLS = {
 
 const MATCHERS = [
   ['requirements', /(需求|澄清|范围|验收|prd|requirement|spec)/i],
-  ['ui', /(ui|ux|界面|交互|页面设计|原型|视觉)/i],
-  ['web', /(web|前端|vue|react|页面|浏览器|typescript)/i],
+  ['ui', /(\bui\b|\bux\b|界面|交互|页面设计|原型|视觉)/i],
+  ['web', /(web|前端|vue|react|浏览器|typescript)/i],
   ['app', /(app|uni-?app|小程序|android|ios|移动端)/i],
   ['server', /(server|服务端|后端|api|接口|数据库|java|node|spring)/i],
   ['integration', /(联调|跨端|跨仓|契约|openapi|e2e|集成|integration)/i],
-  ['ops', /(ops|运维|部署|服务器|发布|回滚|ssh|生产)/i],
+  ['ops', /(ops|运维|部署|服务器|发布|回滚|ssh|生产|docker|compose|nginx|容器|kubernetes|k8s|helm)/i],
   ['knowledge', /(经验|知识|复盘|晋升|归档|去重|治理|自我升级|自适应演化|系统演化|流程升级|模板维护|项目接入|维护清单|knowledge)/i]
 ];
 

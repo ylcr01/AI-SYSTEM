@@ -62,9 +62,75 @@ test('invalid project module subpath fails validation', () => {
 });
 
 test('registered external templates have no identity errors', () => {
-  const probes = probeRegistry(loadRegistry()).filter((probe) => probe.type === 'template');
-  assert.equal(probes.length, 3);
+  const registry = loadRegistry();
+  const probes = probeRegistry(registry).filter((probe) => probe.type === 'template');
+  assert.equal(probes.length, registry.templates.templates.filter((template) => template.enabled).length);
   assert.ok(probes.every((probe) => probe.errors.length === 0));
+});
+
+test('project module can only bind a template with the same role', () => {
+  const registry = loadRegistry();
+  registry.projects.projects[0].modules[0].templateId = 'app-uniapp';
+  const result = validateRegistry(registry);
+  assert.ok(result.errors.some((item) => {
+    return item.location.endsWith('.templateId') && item.message.includes('角色');
+  }));
+});
+
+test('unknown registry fields and escaping entrypoints fail validation', () => {
+  const registry = loadRegistry();
+  registry.templates.templates[0].unexpected = true;
+  registry.templates.templates[0].entrypoints.agents = '../AGENTS.md';
+  const result = validateRegistry(registry);
+  assert.ok(result.errors.some((item) => item.location.endsWith('.unexpected')));
+  assert.ok(result.errors.some((item) => item.location.endsWith('.entrypoints.agents')));
+});
+
+test('drive-relative entrypoints and incomplete knowledge configuration fail validation', () => {
+  const registry = loadRegistry();
+  registry.templates.templates[0].entrypoints.agents = 'C:outside.md';
+  delete registry.templates.templates[0].knowledge.root;
+  const result = validateRegistry(registry);
+  assert.ok(result.errors.some((item) => item.location.endsWith('.entrypoints.agents')));
+  assert.ok(result.errors.some((item) => item.location.endsWith('.knowledge.root')));
+});
+
+test('ambiguous remote ownership fails while disjoint monorepo subpaths remain valid', () => {
+  const registry = loadRegistry();
+  registry.projects.projects.push({
+    id: 'shared-monorepo',
+    enabled: true,
+    localPathKey: 'project.shared-monorepo',
+    entrypoints: { agents: 'AGENTS.md' },
+    modules: [
+      {
+        id: 'shared-web',
+        role: 'web',
+        localPathKey: 'project.shared-monorepo.web',
+        canonicalRemote: 'example.com/team/shared',
+        subpath: 'apps/web',
+        templateId: 'web-vben'
+      },
+      {
+        id: 'shared-server',
+        role: 'server',
+        localPathKey: 'project.shared-monorepo.server',
+        canonicalRemote: 'example.com/team/shared',
+        subpath: 'apps/server',
+        templateId: 'server-ruoyi'
+      }
+    ]
+  });
+  assert.deepEqual(validateRegistry(registry).errors, []);
+
+  delete registry.projects.projects.at(-1).modules[1].subpath;
+  let result = validateRegistry(registry);
+  assert.ok(result.errors.some((item) => item.message.includes('remote 身份')));
+
+  registry.projects.projects.at(-1).modules[1].canonicalRemote =
+    registry.templates.templates[0].repository.canonicalRemote;
+  result = validateRegistry(registry);
+  assert.ok(result.errors.some((item) => item.message.includes('模板 web-vben')));
 });
 
 test('registered project subpath modules have no identity errors', () => {

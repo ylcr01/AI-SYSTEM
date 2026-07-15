@@ -32,7 +32,7 @@ function parseDocument(filePath, sourceType, sourceId, sourceRoot) {
   const status = content.match(/^status:\s*(candidate|validated|promoted|archived)\s*$/m)?.[1] ?? null;
   const relativePath = path.relative(sourceRoot, filePath).replaceAll('\\', '/');
   return {
-    id: sourceType + ':' + sourceId + ':' + path.basename(filePath),
+    id: sourceType + ':' + sourceId + ':' + relativePath,
     title,
     sourceType,
     sourceId,
@@ -40,6 +40,30 @@ function parseDocument(filePath, sourceType, sourceId, sourceRoot) {
     status,
     path: sourceType === 'central' ? relativePath : sourceType + '/' + sourceId + '/' + relativePath
   };
+}
+
+function isInside(root, target) {
+  const relativePath = path.relative(root, target);
+  return relativePath === '' || (!relativePath.startsWith('..') && !path.isAbsolute(relativePath));
+}
+
+function templateLessonsRoot(template, registry) {
+  const templatePath = registry.localPaths[template.localPathKey];
+  if (!templatePath) {
+    return null;
+  }
+  const manifestPath = path.resolve(templatePath, template.knowledge.manifest);
+  if (!isInside(path.resolve(templatePath), manifestPath) || !fs.existsSync(manifestPath)) {
+    return null;
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const configuredRoot = manifest.knowledge?.lessonsRoot;
+  const fallbackRoot = path.join(template.knowledge.root, '30-经验');
+  const lessonsRoot = path.resolve(templatePath, configuredRoot ?? fallbackRoot);
+  if (!isInside(path.resolve(templatePath), lessonsRoot)) {
+    throw new Error('模板经验目录越界: ' + template.id);
+  }
+  return lessonsRoot;
 }
 
 function collectIndex() {
@@ -56,8 +80,7 @@ function collectIndex() {
     if (template.knowledge.mode !== 'in-repo') {
       continue;
     }
-    const templatePath = registry.localPaths[template.localPathKey];
-    const knowledgeRoot = templatePath ? path.join(templatePath, template.knowledge.root) : null;
+    const knowledgeRoot = templateLessonsRoot(template, registry);
     for (const filePath of listMarkdown(knowledgeRoot)) {
       documents.push(parseDocument(filePath, 'template', template.id, knowledgeRoot));
     }

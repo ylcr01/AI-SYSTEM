@@ -44,6 +44,10 @@ function optionalString(name) {
 
 try {
   const status = required('status');
+  const knowledgeDecision = optionalString('knowledge-decision');
+  if (['candidate', 'validated', 'promoted'].includes(knowledgeDecision)) {
+    throw new Error('强知识决策必须通过 task-lifecycle finish 的内部检查与 TaskRun 证据门禁');
+  }
   const record = createOutcomeRecord({
     taskId: required('task-id'),
     variant: String(args.variant ?? 'baseline'),
@@ -57,7 +61,7 @@ try {
     templateExpected: optionalBooleanValue('template-expected'),
     templateMatched: optionalBooleanValue('template-matched'),
     userCorrections: optionalNumberValue('user-corrections'),
-    knowledgeDecision: optionalString('knowledge-decision'),
+    knowledgeDecision,
     knowledgeScope: optionalString('knowledge-scope'),
     knowledgeNote: optionalString('knowledge-note'),
     taskType: optionalString('task-type'),

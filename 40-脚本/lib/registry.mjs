@@ -104,7 +104,8 @@ function validateSubpath(value, location, errors) {
     return;
   }
   if (
-    value.includes('\\')
+    /^[A-Za-z]:/.test(value)
+    || value.includes('\\')
     || path.posix.isAbsolute(value)
     || path.win32.isAbsolute(value)
     || value === '.'
@@ -116,13 +117,84 @@ function validateSubpath(value, location, errors) {
   }
 }
 
+function validateKnownKeys(value, allowedKeys, location, errors) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return;
+  }
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      addError(errors, location + '.' + key, '未知字段');
+    }
+  }
+}
+
+function validateRelativePath(value, location, errors) {
+  if (typeof value !== 'string' || !value) {
+    addError(errors, location, '必须是非空相对路径');
+    return;
+  }
+  if (
+    /^[A-Za-z]:/.test(value)
+    || value.includes('\\')
+    || path.posix.isAbsolute(value)
+    || path.win32.isAbsolute(value)
+    || value.endsWith('/')
+    || value.split('/').some((segment) => segment === '.' || segment === '..')
+    || path.posix.normalize(value) !== value
+  ) {
+    addError(errors, location, '必须使用正斜杠且不能越出仓库');
+  }
+}
+
+function subpathsOverlap(first, second) {
+  if (!first || !second) {
+    return true;
+  }
+  return first === second
+    || first.startsWith(second + '/')
+    || second.startsWith(first + '/');
+}
+
+function registerRemoteOwner(remoteOwners, remoteValue, owner, location, errors) {
+  const remote = normalizeRemote(remoteValue);
+  if (!remote || !remote.includes('/')) {
+    return;
+  }
+  const owners = remoteOwners.get(remote) ?? [];
+  for (const existing of owners) {
+    if (existing.kind === owner.kind && existing.id === owner.id) {
+      continue;
+    }
+    if (
+      existing.kind === 'template'
+      || owner.kind === 'template'
+      || subpathsOverlap(existing.subpath, owner.subpath)
+    ) {
+      addError(
+        errors,
+        location,
+        'remote 身份与' + (existing.kind === 'template' ? '模板 ' : '模块 ') + existing.id + ' 冲突'
+      );
+      return;
+    }
+  }
+  owners.push(owner);
+  remoteOwners.set(remote, owners);
+}
+
 export function validateRegistry(registry) {
   const errors = [];
   const warnings = [];
   const templateIds = new Set();
+  const templatesById = new Map();
+  const remoteOwners = new Map();
   const projectIds = new Set();
   const moduleIds = new Set();
   const pathKeys = new Set();
+
+  validateKnownKeys(registry.templates, ['schemaVersion', 'templates'], 'templates', errors);
+  validateKnownKeys(registry.projects, ['schemaVersion', 'projects'], 'projects', errors);
 
   if (registry.templates?.schemaVersion !== 1) {
     addError(errors, 'templates.schemaVersion', '只支持版本 1');
@@ -139,11 +211,18 @@ export function validateRegistry(registry) {
 
   for (const [index, template] of (registry.templates?.templates ?? []).entries()) {
     const base = 'templates[' + index + ']';
+    validateKnownKeys(template, [
+      'id', 'role', 'enabled', 'repository', 'localPathKey', 'entrypoints', 'knowledge'
+    ], base, errors);
+    validateKnownKeys(template.repository, ['canonicalRemote', 'allowedRemotes'], base + '.repository', errors);
+    validateKnownKeys(template.entrypoints, ['agents', 'manifest'], base + '.entrypoints', errors);
+    validateKnownKeys(template.knowledge, ['mode', 'root', 'manifest'], base + '.knowledge', errors);
     validateId(template.id, base + '.id', errors);
     if (templateIds.has(template.id)) {
       addError(errors, base + '.id', '模板 ID 重复');
     }
     templateIds.add(template.id);
+    templatesById.set(template.id, template);
 
     if (!VALID_ROLES.has(template.role)) {
       addError(errors, base + '.role', '未知角色');
@@ -156,8 +235,20 @@ export function validateRegistry(registry) {
       addError(errors, base + '.repository.allowedRemotes', '至少登记一个 remote');
     } else {
       const allowed = template.repository.allowedRemotes.map(normalizeRemote);
+      for (const [remoteIndex, remote] of template.repository.allowedRemotes.entries()) {
+        validateRemote(remote, base + '.repository.allowedRemotes[' + remoteIndex + ']', errors);
+      }
       if (!allowed.includes(normalizeRemote(template.repository.canonicalRemote))) {
         addError(errors, base + '.repository.allowedRemotes', '必须包含 canonicalRemote');
+      }
+      if (template.enabled) {
+        for (const remote of new Set(allowed.filter(Boolean))) {
+          registerRemoteOwner(remoteOwners, remote, {
+            kind: 'template',
+            id: template.id,
+            subpath: null
+          }, base + '.repository.allowedRemotes', errors);
+        }
       }
     }
     if (typeof template.localPathKey !== 'string' || template.localPathKey.length < 3) {
@@ -169,17 +260,33 @@ export function validateRegistry(registry) {
     pathKeys.add(template.localPathKey);
     if (!template.entrypoints?.agents || !template.entrypoints?.manifest) {
       addError(errors, base + '.entrypoints', '必须登记 agents 和 manifest');
+    } else {
+      validateRelativePath(template.entrypoints.agents, base + '.entrypoints.agents', errors);
+      validateRelativePath(template.entrypoints.manifest, base + '.entrypoints.manifest', errors);
     }
     if (!['in-repo', 'sidecar', 'none'].includes(template.knowledge?.mode)) {
       addError(errors, base + '.knowledge.mode', '未知知识模式');
     }
-    if (template.knowledge?.mode === 'in-repo' && !template.knowledge?.manifest) {
-      addError(errors, base + '.knowledge.manifest', '仓内知识必须登记 manifest');
+    if (!template.knowledge?.root) {
+      addError(errors, base + '.knowledge.root', '缺少知识根目录');
+    } else {
+      validateRelativePath(template.knowledge.root, base + '.knowledge.root', errors);
+    }
+    if (!template.knowledge?.manifest) {
+      addError(errors, base + '.knowledge.manifest', '缺少知识 manifest');
+    } else {
+      validateRelativePath(template.knowledge.manifest, base + '.knowledge.manifest', errors);
+    }
+    if (template.knowledge?.root && template.knowledge?.manifest
+      && !template.knowledge.manifest.startsWith(template.knowledge.root + '/')) {
+      addError(errors, base + '.knowledge.manifest', '知识 manifest 必须位于知识根目录内');
     }
   }
 
   for (const [index, project] of (registry.projects?.projects ?? []).entries()) {
     const base = 'projects[' + index + ']';
+    validateKnownKeys(project, ['id', 'enabled', 'localPathKey', 'entrypoints', 'modules'], base, errors);
+    validateKnownKeys(project.entrypoints, ['agents', 'docs'], base + '.entrypoints', errors);
     validateId(project.id, base + '.id', errors);
     if (projectIds.has(project.id)) {
       addError(errors, base + '.id', '项目 ID 重复');
@@ -190,9 +297,18 @@ export function validateRegistry(registry) {
     }
     if (typeof project.localPathKey !== 'string' || !project.localPathKey) {
       addError(errors, base + '.localPathKey', '缺少项目路径键');
+    } else if (pathKeys.has(project.localPathKey)) {
+      addError(errors, base + '.localPathKey', '路径键重复');
+    } else {
+      pathKeys.add(project.localPathKey);
     }
     if (!project.entrypoints?.agents) {
       addError(errors, base + '.entrypoints.agents', '缺少项目入口');
+    } else {
+      validateRelativePath(project.entrypoints.agents, base + '.entrypoints.agents', errors);
+    }
+    if (project.entrypoints?.docs) {
+      validateRelativePath(project.entrypoints.docs, base + '.entrypoints.docs', errors);
     }
     if (!Array.isArray(project.modules)) {
       addError(errors, base + '.modules', '必须是数组');
@@ -201,6 +317,9 @@ export function validateRegistry(registry) {
 
     for (const [moduleIndex, module] of project.modules.entries()) {
       const moduleBase = base + '.modules[' + moduleIndex + ']';
+      validateKnownKeys(module, [
+        'id', 'role', 'localPathKey', 'canonicalRemote', 'subpath', 'templateId'
+      ], moduleBase, errors);
       validateId(module.id, moduleBase + '.id', errors);
       if (moduleIds.has(module.id)) {
         addError(errors, moduleBase + '.id', '模块 ID 重复');
@@ -211,11 +330,30 @@ export function validateRegistry(registry) {
       }
       if (!module.localPathKey) {
         addError(errors, moduleBase + '.localPathKey', '缺少模块路径键');
+      } else if (pathKeys.has(module.localPathKey)) {
+        addError(errors, moduleBase + '.localPathKey', '路径键重复');
+      } else {
+        pathKeys.add(module.localPathKey);
       }
       validateRemote(module.canonicalRemote, moduleBase + '.canonicalRemote', errors);
       validateSubpath(module.subpath, moduleBase + '.subpath', errors);
+      if (project.enabled) {
+        registerRemoteOwner(remoteOwners, module.canonicalRemote, {
+          kind: 'module',
+          id: module.id,
+          subpath: module.subpath ?? null
+        }, moduleBase + '.canonicalRemote', errors);
+      }
       if (module.templateId && !templateIds.has(module.templateId)) {
         addError(errors, moduleBase + '.templateId', '引用不存在的模板 ' + module.templateId);
+      } else if (module.templateId) {
+        const template = templatesById.get(module.templateId);
+        if (template.role !== module.role) {
+          addError(errors, moduleBase + '.templateId', '模块角色与模板角色不一致');
+        }
+        if (project.enabled && !template.enabled) {
+          addError(errors, moduleBase + '.templateId', '启用项目不能绑定已禁用模板');
+        }
       }
     }
   }
@@ -384,6 +522,7 @@ export function resolveContext(options = {}) {
   const remote = gitRoot ? normalizeRemote(getGitRemote(gitRoot)) : '';
   const pathIdentity = gitRoot ? normalizePath(gitRoot) : normalizePath(cwd);
   const matches = [];
+  const identityConflicts = [];
 
   for (const template of enabledTemplates(registry)) {
     const localPath = registry.localPaths[template.localPathKey];
@@ -393,7 +532,9 @@ export function resolveContext(options = {}) {
     ].map(normalizeRemote);
     const remoteMatch = remote && allowedRemotes.includes(remote);
     const pathMatch = localPath && pathIdentity === normalizePath(localPath);
-    if (remoteMatch || pathMatch) {
+    if (pathMatch && !remoteMatch) {
+      identityConflicts.push(template.id);
+    } else if (pathMatch && remoteMatch) {
       matches.push({ kind: 'template', template, localPath });
     }
   }
@@ -407,9 +548,10 @@ export function resolveContext(options = {}) {
           ? pathContains(localPath, cwd)
           : pathIdentity === normalizePath(localPath)
       );
-      const identityMatch = module.subpath
-        ? remoteMatch && pathMatch
-        : remoteMatch || pathMatch;
+      const identityMatch = remoteMatch && pathMatch;
+      if (pathMatch && !remoteMatch) {
+        identityConflicts.push(module.id);
+      }
       if (identityMatch) {
         matches.push({ kind: 'project-module', project, module, localPath });
       }
@@ -421,13 +563,22 @@ export function resolveContext(options = {}) {
     if (!explicitProject) {
       throw new Error('未找到项目: ' + options.projectId);
     }
+    const projectPath = registry.localPaths[explicitProject.localPathKey] ?? null;
+    if (!projectPath || !fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) {
+      throw new Error('项目本机路径不可访问: ' + explicitProject.id);
+    }
+    const discoveredGitRoot = findGitRoot(projectPath);
+    const projectGitRoot = discoveredGitRoot
+      && normalizePath(discoveredGitRoot) === normalizePath(projectPath)
+      ? discoveredGitRoot
+      : null;
     return {
       kind: 'project',
-      cwd,
-      gitRoot,
-      remote,
+      cwd: projectPath,
+      gitRoot: projectGitRoot,
+      remote: projectGitRoot ? normalizeRemote(getGitRemote(projectGitRoot)) : '',
       project: explicitProject,
-      projectPath: registry.localPaths[explicitProject.localPathKey] ?? null,
+      projectPath,
       registry
     };
   }
@@ -437,15 +588,31 @@ export function resolveContext(options = {}) {
     if (!explicitTemplate) {
       throw new Error('未找到模板: ' + options.templateId);
     }
+    const templatePath = registry.localPaths[explicitTemplate.localPathKey] ?? null;
+    const probe = inspectRepository(
+      explicitTemplate,
+      'template',
+      templatePath,
+      explicitTemplate.repository.canonicalRemote,
+      { ...explicitTemplate.entrypoints, knowledge: explicitTemplate.knowledge?.manifest },
+      explicitTemplate.repository.allowedRemotes
+    );
+    if (probe.errors.length > 0) {
+      throw new Error('模板身份冲突: ' + explicitTemplate.id + ' - ' + probe.errors.join('；'));
+    }
     return {
       kind: 'template',
-      cwd,
-      gitRoot,
-      remote,
+      cwd: templatePath,
+      gitRoot: probe.gitRoot,
+      remote: probe.remote,
       template: explicitTemplate,
-      templatePath: registry.localPaths[explicitTemplate.localPathKey] ?? null,
+      templatePath,
       registry
     };
+  }
+
+  if (identityConflicts.length > 0) {
+    throw new Error('登记路径的 Git remote 与身份冲突: ' + identityConflicts.join(', '));
   }
 
   if (matches.length > 1) {

@@ -1,5 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { parseArgs } from './lib/args.mjs';
-import { finishTask, showTask, startTask } from './lib/task-run.mjs';
+import { confirmTask, finishTask, gateTask, showTask, startTask } from './lib/task-run.mjs';
 
 const args = parseArgs(process.argv.slice(2));
 const command = args._[0];
@@ -43,22 +45,120 @@ function required(name) {
   return value;
 }
 
+const FORBIDDEN_EVIDENCE_KEYS = new Set([
+  'accesstoken',
+  'apikey',
+  'authorization',
+  'clientsecret',
+  'connectionstring',
+  'cookie',
+  'password',
+  'passwd',
+  'privatekey',
+  'rawlog',
+  'refreshtoken',
+  'secret',
+  'secretkey',
+  'stderr',
+  'stdout',
+  'token'
+]);
+
+function assertSafeEvidenceValue(value, key = '') {
+  const normalizedKey = key.replaceAll(/[^a-z0-9]/gi, '').toLowerCase();
+  if (FORBIDDEN_EVIDENCE_KEYS.has(normalizedKey)) {
+    throw new Error('knowledge evidence 禁止保存原始凭据或日志字段: ' + key);
+  }
+  if (typeof value === 'string') {
+    const forbidden = [
+      /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i,
+      /authorization\s*[:=]\s*bearer\s+\S+/i,
+      /cookie\s*[:=]\s*\S+/i,
+      /(?:password|passwd|token|secret|api[_-]?key)\s*[:=]\s*[^\s,;]+/i,
+      /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i
+    ];
+    if (forbidden.some((pattern) => pattern.test(value))) {
+      throw new Error('knowledge evidence 含有疑似凭据或私钥正文');
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertSafeEvidenceValue(item);
+    }
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [childKey, childValue] of Object.entries(value)) {
+      assertSafeEvidenceValue(childValue, childKey);
+    }
+  }
+}
+
+function optionalJsonArrayFile(name) {
+  const value = optionalString(name);
+  if (value === null) {
+    return [];
+  }
+  const filePath = path.resolve(value);
+  const stat = fs.statSync(filePath);
+  if (stat.size > 64 * 1024) {
+    throw new Error('--' + name + ' 文件不能超过 64 KiB');
+  }
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (!Array.isArray(parsed)) {
+    throw new Error('--' + name + ' 必须包含 JSON 数组');
+  }
+  if (parsed.length > 100 || parsed.some((item) => !item || typeof item !== 'object' || Array.isArray(item))) {
+    throw new Error('--' + name + ' 最多包含 100 个 JSON 对象');
+  }
+  assertSafeEvidenceValue(parsed);
+  return parsed;
+}
+
+function requiredJsonObjectFile(name) {
+  const value = required(name);
+  const filePath = path.resolve(value);
+  const stat = fs.statSync(filePath);
+  if (stat.size > 64 * 1024) {
+    throw new Error('--' + name + ' 文件不能超过 64 KiB');
+  }
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('--' + name + ' 必须包含 JSON 对象');
+  }
+  return parsed;
+}
+
 function printHelp() {
   console.log(`用法:
-  node ./40-脚本/task-lifecycle.mjs start --cwd <path> --intent <summary>
+  node ./40-脚本/task-lifecycle.mjs start --cwd <path> --intent <summary> [--proposal-id <evo-id>]
+  node ./40-脚本/task-lifecycle.mjs gate --task-id <id> --gate-file <json>
+  node ./40-脚本/task-lifecycle.mjs confirm --task-id <id> --decision-context-hash <hash> --decision approve|reject
   node ./40-脚本/task-lifecycle.mjs finish --task-id <id> --status <status>
   node ./40-脚本/task-lifecycle.mjs show --task-id <id>
 
+变更决策门禁:
+  gate 根据通用信号生成 proceed|confirm|blocked 决策。
+  confirm 只能确认当前 decisionContextHash，上下文变化后原确认失效。
+
 finish 可选参数:
-  --execute-checks
-  --checks-file <run-checks-json>
+  --execute-checks  # 使用时必须同时显式提供 --check-profile
+  --check-profile fast|standard|full|release
+  --checks-file <run-checks-json>  # 仅用于 none/pending 或失败任务记录
   --turn-id <observability-turn-id>
   --first-pass true|false
   --rework <count>
   --user-corrections <count>
   --knowledge-decision none|pending|candidate|validated|promoted
   --knowledge-scope project|template|universal
-  --knowledge-note <note>`);
+  --knowledge-evidence-file <json-array>
+  --knowledge-note <note>
+
+强知识决策门禁:
+  candidate/validated/promoted 必须使用 --execute-checks，且 project/template 身份已登记。
+  validated/promoted 的 evidence 数组至少包含一个 {"kind":"task-run","taskId":"task-..."} 先前任务。
+  promoted 还要求 start 时绑定已真实晋升的 proposalId；universal 证据规则未定义，当前失败关闭。`);
 }
 
 try {
@@ -78,6 +178,20 @@ try {
       proposalId: optionalString('proposal-id'),
       stateRoot: optionalString('state-root')
     });
+  } else if (command === 'gate') {
+    result = gateTask({
+      taskId: required('task-id'),
+      stateRoot: optionalString('state-root'),
+      gate: requiredJsonObjectFile('gate-file')
+    });
+  } else if (command === 'confirm') {
+    result = confirmTask({
+      taskId: required('task-id'),
+      stateRoot: optionalString('state-root'),
+      decisionContextHash: required('decision-context-hash'),
+      decision: required('decision'),
+      note: optionalString('note')
+    });
   } else if (command === 'finish') {
     result = finishTask({
       taskId: required('task-id'),
@@ -85,6 +199,7 @@ try {
       stateRoot: optionalString('state-root'),
       outcomes: optionalString('outcomes'),
       executeChecks: Boolean(args['execute-checks']),
+      checkProfile: optionalString('check-profile'),
       checksFile: optionalString('checks-file'),
       checkTimeout: optionalNumber('check-timeout'),
       turnId: optionalString('turn-id'),
@@ -93,6 +208,7 @@ try {
       userCorrections: optionalNumber('user-corrections'),
       knowledgeDecision: optionalString('knowledge-decision'),
       knowledgeScope: optionalString('knowledge-scope'),
+      knowledgeEvidence: optionalJsonArrayFile('knowledge-evidence-file'),
       knowledgeNote: optionalString('knowledge-note')
     });
   } else if (command === 'show') {

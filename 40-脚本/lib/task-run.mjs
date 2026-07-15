@@ -3,6 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildContext } from './context-builder.mjs';
+import {
+  assertDecisionGateAllowsCompletion,
+  emptyDecisionGate,
+  evaluateDecisionGate,
+  resolveDecisionGate
+} from './decision-gate.mjs';
+import { assertKnowledgeDecisionGate, assertTaskId } from './knowledge-gate.mjs';
 import { appendOutcome, createOutcomeRecord } from './outcome.mjs';
 import { runGit, SYSTEM_ROOT } from './registry.mjs';
 
@@ -118,7 +125,7 @@ function captureGit(gitRoot) {
 }
 
 function taskPath(stateRoot, taskId) {
-  return path.join(stateRoot, 'task-runs', taskId + '.json');
+  return path.join(stateRoot, 'task-runs', assertTaskId(taskId) + '.json');
 }
 
 function writeTask(filePath, task) {
@@ -133,6 +140,12 @@ function readTask(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
+function assertTaskIsMutable(task) {
+  if (TERMINAL_STATUSES.has(task.status)) {
+    throw new Error('TaskRun 已完成，不能更新决策门禁');
+  }
+}
+
 function derivedTaskType(context) {
   return context.role ?? context.skills[0]?.name ?? null;
 }
@@ -143,21 +156,28 @@ function readChecks(options, task) {
     if (result.mode !== 'execute' || !Array.isArray(result.results)) {
       throw new Error('checksFile 必须是 run-checks.mjs --execute 的 JSON 输出');
     }
-    return result;
+    return { checks: result, provenance: 'external-file' };
   }
   if (!options.executeChecks) {
-    return null;
+    return { checks: null, provenance: 'none' };
+  }
+  if (!options.checkProfile) {
+    throw new Error('--execute-checks 必须显式提供 --check-profile fast|standard|full|release');
   }
   const cwd = task.context.context.module?.path
     ?? task.context.context.gitRoot
     ?? task.context.context.cwd;
   const args = [path.join(SYSTEM_ROOT, '40-脚本', 'run-checks.mjs'), '--cwd', cwd, '--execute'];
+  if (options.checkProfile) {
+    args.push('--profile', options.checkProfile);
+  }
   if (options.checkTimeout) {
     args.push('--timeout', String(options.checkTimeout));
   }
   const result = spawnSync(process.execPath, args, {
     cwd: SYSTEM_ROOT,
     encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
     windowsHide: true,
     timeout: Number(options.checkTimeout ?? 600000) + 5000
   });
@@ -165,7 +185,7 @@ function readChecks(options, task) {
     throw new Error('验证编排没有返回 JSON: ' + (result.stderr || result.error?.message || 'unknown'));
   }
   try {
-    return JSON.parse(result.stdout);
+    return { checks: JSON.parse(result.stdout), provenance: 'internal-execution' };
   } catch (error) {
     throw new Error('验证编排输出无法解析: ' + error.message);
   }
@@ -192,8 +212,108 @@ function readObservability(stateRoot, turnId) {
   };
 }
 
-function checkSummary(checks) {
+function textDigest(value) {
+  const text = typeof value === 'string' ? value : '';
+  return {
+    bytes: Buffer.byteLength(text, 'utf8'),
+    sha256: text === '' ? null : crypto.createHash('sha256').update(text).digest('hex')
+  };
+}
+
+function outputDigest(value, totalBytes, truncated) {
+  const tail = textDigest(value);
+  return {
+    bytes: Number.isInteger(totalBytes) && totalBytes >= 0 ? totalBytes : tail.bytes,
+    tailBytes: tail.bytes,
+    sha256: tail.sha256,
+    digestScope: truncated === true ? 'tail' : 'full',
+    truncated: truncated === true
+  };
+}
+
+export function checksForStorage(checks) {
   if (!checks) {
+    return null;
+  }
+  return {
+    mode: checks.mode ?? null,
+    profile: checks.profile ?? null,
+    templateId: checks.templateId ?? null,
+    role: checks.role ?? null,
+    plannedChecks: Number.isInteger(checks.plannedChecks) ? checks.plannedChecks : null,
+    status: checks.status ?? null,
+    reason: checks.reason ?? null,
+    ok: checks.ok === true,
+    results: Array.isArray(checks.results) ? checks.results.map((item) => ({
+      name: item.name ?? null,
+      status: item.status ?? null,
+      durationMs: item.durationMs ?? null,
+      stdout: outputDigest(item.stdout, item.stdoutBytes, item.stdoutTruncated),
+      stderr: outputDigest(item.stderr, item.stderrBytes, item.stderrTruncated),
+      error: textDigest(item.error)
+    })) : []
+  };
+}
+
+function failureKind(value) {
+  const text = String(value ?? '');
+  if (/check-profile|profile/i.test(text)) {
+    return 'configuration-error';
+  }
+  if (/ENOBUFS|maxBuffer/i.test(text)) {
+    return 'output-buffer';
+  }
+  if (/ETIMEDOUT|timed?\s*out/i.test(text)) {
+    return 'timeout';
+  }
+  return text ? 'spawn-error' : 'exit-code';
+}
+
+function sanitizedTail(value) {
+  return String(value ?? '')
+    .slice(-4000)
+    .replaceAll(/\u001b\[[0-9;]*m/g, '')
+    .replaceAll(/(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi, '$1[REDACTED]')
+    .replaceAll(/((?:password|passwd|token|secret|api[_-]?key|cookie)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .replaceAll(/([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, '$1[REDACTED]@')
+    .replaceAll(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*/gi, '[REDACTED PRIVATE KEY]');
+}
+
+function failedCheck(checks) {
+  const item = checks?.results?.find((result) => result.status !== 0 || result.error);
+  if (!item) {
+    return null;
+  }
+  return {
+    name: item.name ?? null,
+    status: item.status ?? null,
+    durationMs: item.durationMs ?? null,
+    kind: item.error ? failureKind(item.error) : 'exit-code',
+    stdoutTail: sanitizedTail(item.stdout),
+    stderrTail: sanitizedTail(item.stderr)
+  };
+}
+
+function appendFailedCheckAttempt(stateRoot, task, details = {}) {
+  const directory = path.join(stateRoot, 'task-checks');
+  const filePath = path.join(directory, task.taskId + '-attempts.jsonl');
+  fs.mkdirSync(directory, { recursive: true });
+  const record = {
+    schemaVersion: 1,
+    taskId: task.taskId,
+    recordedAt: new Date().toISOString(),
+    outcome: 'failed',
+    provenance: details.provenance ?? 'none',
+    profile: details.profile ?? null,
+    failure: details.failure ?? null,
+    checks: checksForStorage(details.checks ?? null)
+  };
+  fs.appendFileSync(filePath, JSON.stringify(record) + '\n', 'utf8');
+  return filePath;
+}
+
+export function checkSummary(checks) {
+  if (!checks || checks.status === 'unavailable' || checks.reason === 'no-checks-for-profile') {
     return {
       passed: null,
       total: null,
@@ -202,7 +322,7 @@ function checkSummary(checks) {
   }
   return {
     passed: checks.results.filter((item) => item.status === 0 && !item.error).length,
-    total: checks.results.length,
+    total: Number.isInteger(checks.plannedChecks) ? checks.plannedChecks : checks.results.length,
     confidence: 'actual'
   };
 }
@@ -232,7 +352,7 @@ export function startTask(options = {}) {
   ];
   const now = new Date().toISOString();
   const task = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     taskId,
     status: 'running',
     variant: options.variant ?? 'baseline',
@@ -247,6 +367,7 @@ export function startTask(options = {}) {
     evolution: {
       proposalId: options.proposalId ?? null
     },
+    decisionGate: emptyDecisionGate(),
     context,
     baseline: {
       git,
@@ -256,6 +377,7 @@ export function startTask(options = {}) {
       finalGit: null,
       changedFiles: [],
       checks: null,
+      checkProvenance: 'none',
       checkSummary: checkSummary(null)
     },
     observability: {
@@ -283,6 +405,42 @@ export function startTask(options = {}) {
   return { task, filePath, stateRoot };
 }
 
+export function gateTask(options = {}) {
+  if (!options.taskId) {
+    throw new Error('缺少 taskId');
+  }
+  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
+  const filePath = taskPath(stateRoot, options.taskId);
+  const task = readTask(filePath);
+  assertTaskIsMutable(task);
+  const previousGate = task.decisionGate;
+  const decisionGate = evaluateDecisionGate(options.gate);
+  if (previousGate?.decisionContextHash === decisionGate.decisionContextHash) {
+    decisionGate.resolution = previousGate.resolution ?? null;
+  }
+  task.schemaVersion = Math.max(Number(task.schemaVersion ?? 0), 3);
+  task.decisionGate = decisionGate;
+  writeTask(filePath, task);
+  return { task, filePath, stateRoot };
+}
+
+export function confirmTask(options = {}) {
+  if (!options.taskId) {
+    throw new Error('缺少 taskId');
+  }
+  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
+  const filePath = taskPath(stateRoot, options.taskId);
+  const task = readTask(filePath);
+  assertTaskIsMutable(task);
+  task.decisionGate = resolveDecisionGate(task.decisionGate, {
+    decision: options.decision,
+    decisionContextHash: options.decisionContextHash,
+    note: options.note
+  });
+  writeTask(filePath, task);
+  return { task, filePath, stateRoot };
+}
+
 export function finishTask(options = {}) {
   if (!options.taskId) {
     throw new Error('缺少 taskId');
@@ -300,10 +458,44 @@ export function finishTask(options = {}) {
     }
     return { task, filePath, stateRoot, idempotent: true };
   }
+  assertDecisionGateAllowsCompletion(task, status);
 
   const finishedAt = new Date().toISOString();
-  const checks = readChecks(options, task);
+  let checkExecution;
+  try {
+    checkExecution = readChecks(options, task);
+  } catch (error) {
+    const reportPath = appendFailedCheckAttempt(stateRoot, task, {
+      provenance: options.executeChecks && options.checkProfile ? 'internal-execution' : 'none',
+      profile: options.checkProfile ?? null,
+      failure: {
+        name: 'check-orchestration',
+        status: null,
+        durationMs: null,
+        kind: failureKind(error.message)
+      }
+    });
+    throw new Error(error.message + '；失败记录: ' + reportPath);
+  }
+  const checks = checkExecution.checks;
+  const checkProvenance = checkExecution.provenance;
   const checksSummary = checkSummary(checks);
+  if (status === 'completed' && checks && checks.ok !== true) {
+    const failure = failedCheck(checks) ?? {
+      name: 'check-plan',
+      status: null,
+      durationMs: null,
+      kind: checks.reason ?? 'unavailable'
+    };
+    const reportPath = appendFailedCheckAttempt(stateRoot, task, {
+      provenance: checkProvenance,
+      profile: checks.profile ?? options.checkProfile ?? null,
+      failure,
+      checks
+    });
+    throw new Error('验证未通过: ' + (failure.name ?? 'unknown')
+      + ' (' + failure.kind + ')；失败记录: ' + reportPath);
+  }
   const observability = readObservability(stateRoot, options.turnId);
   const observedDuration = observability?.available ? observability.task.timing?.taskWallMs ?? null : null;
   const lifecycleDuration = Math.max(0, Date.parse(finishedAt) - Date.parse(task.startedAt));
@@ -319,6 +511,17 @@ export function finishTask(options = {}) {
   const reworkCount = measurement(options.reworkCount ?? null, options.reworkCount === null || options.reworkCount === undefined ? 'unavailable' : 'reported');
   const userCorrections = measurement(options.userCorrections ?? null, options.userCorrections === null || options.userCorrections === undefined ? 'unavailable' : 'reported');
   const knowledgeDecision = options.knowledgeDecision ?? null;
+  assertKnowledgeDecisionGate({
+    task,
+    status,
+    decision: knowledgeDecision,
+    scope: options.knowledgeScope ?? null,
+    stateRoot,
+    checks,
+    checkSummary: checksSummary,
+    checkProvenance,
+    evidence: options.knowledgeEvidence ?? []
+  });
   const outcome = createOutcomeRecord({
     taskId: task.taskId,
     variant: task.variant,
@@ -358,7 +561,8 @@ export function finishTask(options = {}) {
   task.execution = {
     finalGit,
     changedFiles,
-    checks,
+    checks: checksForStorage(checks),
+    checkProvenance,
     checkSummary: checksSummary
   };
   task.observability = {
@@ -386,7 +590,7 @@ export function finishTask(options = {}) {
     confidence: 'actual'
   });
   if (checks) {
-    task.evidence.push({ type: 'checks', confidence: 'actual' });
+    task.evidence.push({ type: 'checks', confidence: checksSummary.confidence });
   }
   if (observability?.available) {
     task.evidence.push({ type: 'observability', taskId: options.turnId, confidence: 'actual' });

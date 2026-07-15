@@ -39,3 +39,25 @@ test('adaptive system evolution selects knowledge governance', () => {
   });
   assert.deepEqual(skills.map((item) => item.name), ['knowledge']);
 });
+
+test('container deployment intent selects environment operations', () => {
+  const skills = selectSkills({
+    intent: '维护 Docker Compose 与 Nginx 部署模板'
+  });
+  assert.deepEqual(skills.map((item) => item.name), ['ops']);
+});
+
+test('Linux deployment wording does not accidentally select UI through ux substring', () => {
+  const skills = selectSkills({
+    intent: '复核 Linux Docker Compose Nginx 运维模板与服务器清单'
+  });
+  assert.deepEqual(skills.map((item) => item.name), ['ops']);
+});
+
+test('an App page task does not load the Web capability by generic wording', () => {
+  const skills = selectSkills({
+    intent: '复核移动端登录请求、页面分包与多端构建',
+    role: 'app'
+  });
+  assert.deepEqual(skills.map((item) => item.name), ['app']);
+});

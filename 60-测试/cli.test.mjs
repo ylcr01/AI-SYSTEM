@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SYSTEM_ROOT } from '../40-脚本/lib/registry.mjs';
+import { checkSummary, checksForStorage } from '../40-脚本/lib/task-run.mjs';
 
 function run(script, args = []) {
   return spawnSync(process.execPath, [path.join(SYSTEM_ROOT, '40-脚本', script), ...args], {
@@ -25,12 +26,40 @@ function runGitCommand(cwd, args) {
   return result.stdout.trim();
 }
 
+function recordProceedGate(stateRoot, taskId) {
+  const gateFile = path.join(stateRoot, 'decision-gate.json');
+  fs.writeFileSync(gateFile, JSON.stringify({
+    context: {
+      goal: '验证现有任务生命周期',
+      scope: ['test-fixture'],
+      behaviorChanges: []
+    },
+    signals: [],
+    assumptions: [],
+    questions: []
+  }));
+  const result = run('task-lifecycle.mjs', [
+    'gate',
+    '--state-root', stateRoot,
+    '--task-id', taskId,
+    '--gate-file', gateFile
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+}
+
 test('registry CLI probes external templates', () => {
   const result = run('validate-registry.mjs', ['--probe', '--json']);
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
   assert.equal(output.ok, true);
-  assert.equal(output.probes.filter((probe) => probe.type === 'template').length, 3);
+  const templates = JSON.parse(fs.readFileSync(
+    path.join(SYSTEM_ROOT, '10-注册表', 'templates.json'),
+    'utf8'
+  ));
+  assert.equal(
+    output.probes.filter((probe) => probe.type === 'template').length,
+    templates.templates.filter((template) => template.enabled).length
+  );
 });
 
 test('check planner does not execute commands by default', () => {
@@ -52,6 +81,204 @@ test('check planner uses a registered subpath module and its template checks', (
   assert.equal(path.resolve(output.checkRoot), path.resolve(modulePath));
   assert.equal(output.templateId, 'web-vben');
   assert.ok(output.checks.some((check) => check.name === 'web-ele-typecheck'));
+});
+
+test('check planner selects manifest checks by profile', () => {
+  const localPaths = JSON.parse(fs.readFileSync(
+    path.join(SYSTEM_ROOT, '10-注册表', 'local.paths.json'),
+    'utf8'
+  ));
+  const modulePath = localPaths['project.vehicle-reservation.web'];
+  const fast = run('run-checks.mjs', ['--cwd', modulePath, '--profile', 'fast']);
+  assert.equal(fast.status, 0, fast.stderr);
+  const fastOutput = JSON.parse(fast.stdout);
+  assert.equal(fastOutput.profile, 'fast');
+  assert.deepEqual(
+    fastOutput.checks.map((check) => check.name),
+    ['text-integrity', 'template-security']
+  );
+
+  const standard = run('run-checks.mjs', ['--cwd', modulePath, '--profile', 'standard']);
+  assert.equal(standard.status, 0, standard.stderr);
+  assert.deepEqual(
+    JSON.parse(standard.stdout).checks.map((check) => check.name),
+    [
+      'text-integrity',
+      'template-security',
+      'template-security-tests',
+      'web-core-tests',
+      'web-ele-typecheck'
+    ]
+  );
+});
+
+test('check planner rejects an unknown profile', () => {
+  const result = run('run-checks.mjs', ['--cwd', SYSTEM_ROOT, '--profile', 'quick']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /--profile/);
+});
+
+test('check execution reports unavailable instead of passing with zero selected checks', () => {
+  const result = run('run-checks.mjs', [
+    '--cwd',
+    SYSTEM_ROOT,
+    '--profile',
+    'fast',
+    '--execute'
+  ]);
+  assert.equal(result.status, 1, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.equal(output.ok, false);
+  assert.equal(output.status, 'unavailable');
+  assert.equal(output.reason, 'no-checks-for-profile');
+});
+
+test('failed check summaries retain the planned total after early stop', () => {
+  assert.deepEqual(checkSummary({
+    status: 'failed',
+    plannedChecks: 3,
+    results: [{ status: 1, error: null }]
+  }), {
+    passed: 0,
+    total: 3,
+    confidence: 'actual'
+  });
+});
+
+test('stored check evidence keeps hashes instead of raw command output', () => {
+  const secret = 'Authorization: Bearer should-not-be-stored';
+  const stored = checksForStorage({
+    mode: 'execute',
+    profile: 'full',
+    plannedChecks: 1,
+    status: 'passed',
+    ok: true,
+    results: [{
+      name: 'safe-check',
+      command: 'tool --token should-not-be-stored',
+      status: 0,
+      durationMs: 12,
+      stdout: secret,
+      stderr: '',
+      error: null
+    }]
+  });
+  assert.equal(JSON.stringify(stored).includes('should-not-be-stored'), false);
+  assert.equal(stored.results[0].stdout.bytes, Buffer.byteLength(secret));
+  assert.match(stored.results[0].stdout.sha256, /^[a-f0-9]{64}$/);
+});
+
+test('check execution keeps multi-megabyte command output bounded', () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-check-output-'));
+  fs.mkdirSync(path.join(temporaryRoot, '.ai'));
+  fs.mkdirSync(path.join(temporaryRoot, 'scripts'));
+  fs.writeFileSync(path.join(temporaryRoot, 'scripts', 'large-output.mjs'), `
+import fs from 'node:fs';
+fs.writeSync(1, Buffer.alloc(4 * 1024 * 1024, 65));
+fs.writeSync(1, Buffer.from('STDOUT-END'));
+fs.writeSync(2, Buffer.alloc(4 * 1024 * 1024, 66));
+fs.writeSync(2, Buffer.from('STDERR-END'));
+`);
+  fs.writeFileSync(path.join(temporaryRoot, '.ai', 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    role: 'server',
+    checks: [{
+      name: 'large-output',
+      command: 'node',
+      args: ['scripts/large-output.mjs'],
+      profiles: ['full'],
+      sideEffect: 'none'
+    }]
+  }));
+  const result = run('run-checks.mjs', [
+    '--cwd', temporaryRoot,
+    '--profile', 'full',
+    '--execute'
+  ]);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.ok(Buffer.byteLength(result.stdout) < 32 * 1024);
+  const output = JSON.parse(result.stdout);
+  assert.equal(output.results[0].stdoutTruncated, true);
+  assert.equal(output.results[0].stderrTruncated, true);
+  assert.ok(output.results[0].stdoutBytes > 4 * 1024 * 1024);
+  assert.ok(output.results[0].stderrBytes > 4 * 1024 * 1024);
+});
+
+test('check planner rejects malformed transient manifest metadata before execution', () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-checks-'));
+  fs.mkdirSync(path.join(temporaryRoot, '.ai'), { recursive: true });
+  fs.writeFileSync(path.join(temporaryRoot, '.ai', 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    role: 'server',
+    checks: [{
+      name: 'invalid',
+      command: 42,
+      args: [{}],
+      profiles: ['ful'],
+      sideEffect: 'none'
+    }]
+  }));
+  const result = run('run-checks.mjs', ['--cwd', temporaryRoot, '--execute']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /manifest 检查配置无效/);
+});
+
+test('ops check planning and execution reject curl and inline code before spawning them', () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-unsafe-ops-checks-'));
+  const marker = path.join(temporaryRoot, 'executed.txt');
+  const manifestPath = path.join(temporaryRoot, '.ai', 'manifest.json');
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+  const writeManifest = (command, checkArgs) => fs.writeFileSync(manifestPath, JSON.stringify({
+    schemaVersion: 1,
+    role: 'ops',
+    checks: [{
+      name: 'unsafe',
+      command,
+      args: checkArgs,
+      sideEffect: 'none'
+    }]
+  }));
+
+  writeManifest('curl', ['https://example.invalid']);
+  const curlPlan = run('run-checks.mjs', ['--cwd', temporaryRoot]);
+  assert.equal(curlPlan.status, 1);
+  assert.match(curlPlan.stderr, /只允许使用 node/);
+
+  writeManifest('node', ['-e', `require('fs').writeFileSync(${JSON.stringify(marker)}, 'bad')`]);
+  const inlinePlan = run('run-checks.mjs', ['--cwd', temporaryRoot]);
+  const inlineExecute = run('run-checks.mjs', ['--cwd', temporaryRoot, '--execute']);
+  assert.equal(inlinePlan.status, 1);
+  assert.equal(inlineExecute.status, 1);
+  assert.match(inlineExecute.stderr, /首个参数必须/);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('Windows batch checks keep quoted command separators inside one argument', {
+  skip: process.platform !== 'win32'
+}, () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-batch-'));
+  const scriptRoot = path.join(temporaryRoot, 'batch checks');
+  fs.mkdirSync(path.join(temporaryRoot, '.ai'), { recursive: true });
+  fs.mkdirSync(scriptRoot, { recursive: true });
+  const scriptPath = path.join(scriptRoot, 'verify.cmd');
+  fs.writeFileSync(
+    scriptPath,
+    '@echo off\r\nnode -e "process.exit(process.argv[1] === \'x&y\' ? 0 : 2)" %*\r\n'
+  );
+  fs.writeFileSync(path.join(temporaryRoot, '.ai', 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    role: 'server',
+    checks: [{
+      name: 'batch-argument',
+      command: scriptPath,
+      args: ['x&y'],
+      profiles: ['full'],
+      sideEffect: 'none'
+    }]
+  }));
+  const result = run('run-checks.mjs', ['--cwd', temporaryRoot, '--execute']);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(JSON.parse(result.stdout).status, 'passed');
 });
 
 test('context builder routes template knowledge by intent', () => {
@@ -81,6 +308,12 @@ test('knowledge index is generated without absolute local paths', () => {
   assert.equal(content.includes('D:\\'), false);
   const index = JSON.parse(content);
   assert.ok(index.count >= 2);
+  assert.equal(
+    index.documents.some((document) => document.sourceType === 'template'
+      && document.path.includes('10-指引')),
+    false
+  );
+  assert.equal(new Set(index.documents.map((document) => document.id)).size, index.documents.length);
 });
 
 test('registry manager can add a project and template-bound module without touching the live registry', () => {
@@ -195,6 +428,7 @@ test('task lifecycle preserves unavailable metrics and finishes idempotently', (
   assert.equal(started.task.status, 'running');
   assert.equal(started.task.outcome.firstPass.value, null);
   assert.equal(started.task.outcome.firstPass.confidence, 'unavailable');
+  recordProceedGate(temporaryRoot, started.task.taskId);
 
   const finishArgs = [
     'finish',
@@ -213,6 +447,7 @@ test('task lifecycle preserves unavailable metrics and finishes idempotently', (
   assert.equal(finished.task.status, 'completed');
   assert.equal(finished.task.execution.checkSummary.total, null);
   assert.equal(finished.task.execution.checkSummary.confidence, 'unavailable');
+  assert.equal(finished.task.execution.checkProvenance, 'none');
   assert.equal(finished.outcomeAppended, true);
 
   const repeated = run('task-lifecycle.mjs', finishArgs);
@@ -222,6 +457,326 @@ test('task lifecycle preserves unavailable metrics and finishes idempotently', (
     .split(/\r?\n/)
     .filter(Boolean);
   assert.equal(outcomes.length, 1);
+});
+
+test('task lifecycle accepts structured knowledge evidence from a JSON file', () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-task-knowledge-'));
+  const evidenceFile = path.join(temporaryRoot, 'evidence.json');
+  fs.writeFileSync(evidenceFile, JSON.stringify([{
+    kind: 'incident',
+    incidentId: 'incident-nginx-502',
+    mode: 'observe',
+    evidenceRefHash: 'sha256:example'
+  }]));
+  const start = run('task-lifecycle.mjs', [
+    'start',
+    '--state-root',
+    temporaryRoot,
+    '--cwd',
+    SYSTEM_ROOT,
+    '--intent',
+    'verify structured knowledge evidence',
+    '--task-type',
+    'system'
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const taskId = JSON.parse(start.stdout).task.taskId;
+  recordProceedGate(temporaryRoot, taskId);
+  const finish = run('task-lifecycle.mjs', [
+    'finish',
+    '--state-root',
+    temporaryRoot,
+    '--task-id',
+    taskId,
+    '--status',
+    'completed',
+    '--knowledge-decision',
+    'pending',
+    '--knowledge-note',
+    'root cause still being verified',
+    '--knowledge-evidence-file',
+    evidenceFile
+  ]);
+  assert.equal(finish.status, 0, finish.stderr);
+  assert.deepEqual(JSON.parse(finish.stdout).task.knowledge.evidence, [{
+    kind: 'incident',
+    incidentId: 'incident-nginx-502',
+    mode: 'observe',
+    evidenceRefHash: 'sha256:example'
+  }]);
+});
+
+test('task lifecycle rejects raw credentials in knowledge evidence', () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-task-unsafe-knowledge-'));
+  const evidenceFile = path.join(temporaryRoot, 'evidence.json');
+  fs.writeFileSync(evidenceFile, JSON.stringify([{
+    kind: 'incident',
+    authorization: 'Bearer should-not-be-stored'
+  }]));
+  const start = run('task-lifecycle.mjs', [
+    'start',
+    '--state-root',
+    temporaryRoot,
+    '--cwd',
+    SYSTEM_ROOT,
+    '--intent',
+    'verify unsafe evidence is rejected',
+    '--task-type',
+    'system'
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const taskId = JSON.parse(start.stdout).task.taskId;
+  recordProceedGate(temporaryRoot, taskId);
+  const finish = run('task-lifecycle.mjs', [
+    'finish',
+    '--state-root',
+    temporaryRoot,
+    '--task-id',
+    taskId,
+    '--status',
+    'completed',
+    '--knowledge-decision',
+    'pending',
+    '--knowledge-note',
+    'unsafe evidence test',
+    '--knowledge-evidence-file',
+    evidenceFile
+  ]);
+  assert.equal(finish.status, 1);
+  assert.match(finish.stderr, /禁止保存原始凭据或日志字段/);
+});
+
+test('task lifecycle rejects forged external checks for a strong knowledge decision', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-forged-knowledge-'));
+  const checksFile = path.join(stateRoot, 'checks.json');
+  fs.writeFileSync(checksFile, JSON.stringify({
+    mode: 'execute',
+    profile: 'full',
+    plannedChecks: 1,
+    status: 'passed',
+    ok: true,
+    results: [{ name: 'forged', status: 0, error: null }]
+  }));
+  const localPaths = JSON.parse(fs.readFileSync(
+    path.join(SYSTEM_ROOT, '10-注册表', 'local.paths.json'),
+    'utf8'
+  ));
+  const templates = JSON.parse(fs.readFileSync(
+    path.join(SYSTEM_ROOT, '10-注册表', 'templates.json'),
+    'utf8'
+  ));
+  const template = templates.templates.find((item) => item.enabled && localPaths[item.localPathKey]);
+  assert.ok(template);
+  const start = run('task-lifecycle.mjs', [
+    'start',
+    '--state-root',
+    stateRoot,
+    '--cwd',
+    localPaths[template.localPathKey],
+    '--template',
+    template.id,
+    '--intent',
+    'verify forged strong knowledge checks are rejected',
+    '--task-type',
+    template.role
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const taskId = JSON.parse(start.stdout).task.taskId;
+  recordProceedGate(stateRoot, taskId);
+  const finish = run('task-lifecycle.mjs', [
+    'finish',
+    '--state-root',
+    stateRoot,
+    '--task-id',
+    taskId,
+    '--status',
+    'completed',
+    '--checks-file',
+    checksFile,
+    '--knowledge-decision',
+    'candidate',
+    '--knowledge-scope',
+    'template'
+  ]);
+  assert.equal(finish.status, 1);
+  assert.match(finish.stderr, /不能使用外部 checks-file/);
+});
+
+test('task lifecycle records internally executed check provenance', () => {
+  const repositoryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-internal-checks-'));
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-internal-state-'));
+  fs.mkdirSync(path.join(repositoryRoot, '.ai'));
+  fs.mkdirSync(path.join(repositoryRoot, 'scripts'));
+  fs.writeFileSync(path.join(repositoryRoot, 'scripts', 'check.mjs'), 'process.exit(0);\n');
+  fs.writeFileSync(path.join(repositoryRoot, '.ai', 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    role: 'server',
+    checks: [{
+      name: 'safe-check',
+      command: 'node',
+      args: ['scripts/check.mjs'],
+      profiles: ['full'],
+      sideEffect: 'none'
+    }]
+  }));
+  const start = run('task-lifecycle.mjs', [
+    'start',
+    '--state-root',
+    stateRoot,
+    '--cwd',
+    repositoryRoot,
+    '--intent',
+    'verify internal check provenance',
+    '--task-type',
+    'server'
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const taskId = JSON.parse(start.stdout).task.taskId;
+  recordProceedGate(stateRoot, taskId);
+  const finish = run('task-lifecycle.mjs', [
+    'finish',
+    '--state-root',
+    stateRoot,
+    '--task-id',
+    taskId,
+    '--status',
+    'completed',
+    '--execute-checks',
+    '--check-profile',
+    'full',
+    '--knowledge-decision',
+    'none'
+  ]);
+  assert.equal(finish.status, 0, finish.stderr);
+  const task = JSON.parse(finish.stdout).task;
+  assert.equal(task.execution.checkProvenance, 'internal-execution');
+  assert.equal(task.execution.checkSummary.passed, 1);
+});
+
+test('task lifecycle requires an explicit profile and records failed check attempts', () => {
+  const repositoryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-failed-checks-'));
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-failed-state-'));
+  fs.mkdirSync(path.join(repositoryRoot, '.ai'));
+  fs.mkdirSync(path.join(repositoryRoot, 'scripts'));
+  fs.writeFileSync(
+    path.join(repositoryRoot, 'scripts', 'check.mjs'),
+    "process.stderr.write('Authorization: Bearer should-not-be-stored\\nEXPECTED-DIAGNOSTIC\\n'); process.exit(7);\n"
+  );
+  fs.writeFileSync(path.join(repositoryRoot, '.ai', 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    role: 'server',
+    checks: [{
+      name: 'failing-check',
+      command: 'node',
+      args: ['scripts/check.mjs'],
+      profiles: ['full'],
+      sideEffect: 'none'
+    }]
+  }));
+  const start = run('task-lifecycle.mjs', [
+    'start',
+    '--state-root', stateRoot,
+    '--cwd', repositoryRoot,
+    '--intent', 'verify failed check attempt records',
+    '--task-type', 'server'
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const taskId = JSON.parse(start.stdout).task.taskId;
+  recordProceedGate(stateRoot, taskId);
+
+  const missingProfile = run('task-lifecycle.mjs', [
+    'finish',
+    '--state-root', stateRoot,
+    '--task-id', taskId,
+    '--status', 'completed',
+    '--execute-checks',
+    '--knowledge-decision', 'none'
+  ]);
+  assert.equal(missingProfile.status, 1);
+  assert.match(missingProfile.stderr, /必须显式提供 --check-profile/);
+
+  const failed = run('task-lifecycle.mjs', [
+    'finish',
+    '--state-root', stateRoot,
+    '--task-id', taskId,
+    '--status', 'completed',
+    '--execute-checks',
+    '--check-profile', 'full',
+    '--knowledge-decision', 'none'
+  ]);
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /failing-check \(exit-code\)/);
+  const attemptsPath = path.join(stateRoot, 'task-checks', taskId + '-attempts.jsonl');
+  const attempts = fs.readFileSync(attemptsPath, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].failure.name, 'check-orchestration');
+  assert.equal(attempts[0].failure.kind, 'configuration-error');
+  assert.equal(attempts[1].failure.name, 'failing-check');
+  assert.match(attempts[1].failure.stderrTail, /EXPECTED-DIAGNOSTIC/);
+  assert.match(attempts[1].failure.stderrTail, /Bearer \[REDACTED\]/);
+  assert.equal(attempts[1].checks.results[0].status, 7);
+  assert.equal(JSON.stringify(attempts).includes('should-not-be-stored'), false);
+});
+
+test('task lifecycle cannot complete with unavailable executed checks', () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-task-checks-'));
+  const checksFile = path.join(temporaryRoot, 'checks.json');
+  fs.writeFileSync(checksFile, JSON.stringify({
+    mode: 'execute',
+    profile: 'fast',
+    status: 'unavailable',
+    reason: 'no-checks-for-profile',
+    ok: false,
+    results: []
+  }));
+  const start = run('task-lifecycle.mjs', [
+    'start',
+    '--state-root',
+    temporaryRoot,
+    '--cwd',
+    SYSTEM_ROOT,
+    '--intent',
+    '验证空检查不能形成假完成',
+    '--task-type',
+    'system'
+  ]);
+  assert.equal(start.status, 0, start.stderr);
+  const taskId = JSON.parse(start.stdout).task.taskId;
+  recordProceedGate(temporaryRoot, taskId);
+  const rejected = run('task-lifecycle.mjs', [
+    'finish',
+    '--state-root',
+    temporaryRoot,
+    '--task-id',
+    taskId,
+    '--status',
+    'completed',
+    '--checks-file',
+    checksFile,
+    '--knowledge-decision',
+    'none'
+  ]);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /验证未通过/);
+
+  const failed = run('task-lifecycle.mjs', [
+    'finish',
+    '--state-root',
+    temporaryRoot,
+    '--task-id',
+    taskId,
+    '--status',
+    'failed',
+    '--checks-file',
+    checksFile,
+    '--knowledge-decision',
+    'none'
+  ]);
+  assert.equal(failed.status, 0, failed.stderr);
+  const task = JSON.parse(failed.stdout).task;
+  assert.equal(task.execution.checkSummary.total, null);
+  assert.equal(task.execution.checkSummary.confidence, 'unavailable');
+  assert.equal(task.execution.checkProvenance, 'external-file');
 });
 
 test('task lifecycle preserves non-ASCII porcelain paths without quoted escapes', () => {
@@ -242,6 +797,7 @@ test('task lifecycle preserves non-ASCII porcelain paths without quoted escapes'
   ]);
   assert.equal(start.status, 0, start.stderr);
   const taskId = JSON.parse(start.stdout).task.taskId;
+  recordProceedGate(stateRoot, taskId);
   const finish = run('task-lifecycle.mjs', [
     'finish',
     '--state-root',
@@ -720,7 +1276,7 @@ test('pending knowledge outcome requires a note', () => {
   assert.match(result.stderr, /knowledge-note/);
 });
 
-test('knowledge candidate requires completed checks and a scope', () => {
+test('direct outcome recording cannot bypass strong knowledge gates', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-outcomes-'));
   const result = run('record-outcome.mjs', [
     '--output',
@@ -735,10 +1291,10 @@ test('knowledge candidate requires completed checks and a scope', () => {
     'project'
   ]);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /检查全部通过/);
+  assert.match(result.stderr, /必须通过 task-lifecycle finish/);
 });
 
-test('validated knowledge outcome requires scope evidence', () => {
+test('direct validated outcome recording also requires task lifecycle evidence', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-outcomes-'));
   const result = run('record-outcome.mjs', [
     '--output',
@@ -757,5 +1313,5 @@ test('validated knowledge outcome requires scope evidence', () => {
     'template'
   ]);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /作用域证据/);
+  assert.match(result.stderr, /必须通过 task-lifecycle finish/);
 });

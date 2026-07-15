@@ -8,6 +8,7 @@ import {
   buildWindowsBatchCommand,
   manifestChecks,
   mergeProjectAndTemplateChecks,
+  planChecks,
   selectChecks,
   validateManifestChecks,
   validateManifestRoutes
@@ -161,4 +162,101 @@ test('manifest routes reject empty keywords and non-string read entries', () => 
   }, { required: true });
   assert.ok(issues.some((issue) => issue.location.endsWith('.keywords')));
   assert.ok(issues.some((issue) => issue.location.endsWith('.read')));
+});
+
+test('impact-aware standard checks select only required and affected groups', () => {
+  const checks = [
+    {
+      name: 'static',
+      profiles: ['fast', 'standard', 'full'],
+      required: true,
+      impacts: ['70-文档/']
+    },
+    {
+      name: 'routing',
+      profiles: ['standard'],
+      required: false,
+      impacts: ['40-脚本/lib/routing.mjs']
+    },
+    {
+      name: 'full',
+      profiles: ['full'],
+      required: false,
+      impacts: null
+    }
+  ];
+  const docs = planChecks(checks, 'standard', {
+    impactAware: true,
+    changedFiles: ['70-文档/example.md'],
+    changeConfidence: 'actual'
+  });
+  assert.equal(docs.effectiveProfile, 'standard');
+  assert.deepEqual(docs.checks.map((check) => check.name), ['static']);
+
+  const routing = planChecks(checks, 'standard', {
+    impactAware: true,
+    changedFiles: ['40-脚本/lib/routing.mjs'],
+    changeConfidence: 'actual'
+  });
+  assert.equal(routing.effectiveProfile, 'standard');
+  assert.deepEqual(routing.checks.map((check) => check.name), ['static', 'routing']);
+});
+
+test('impact-aware standard checks fail closed to full for unknown changes', () => {
+  const checks = [
+    {
+      name: 'static',
+      profiles: ['fast', 'standard', 'full'],
+      required: true,
+      impacts: ['70-文档/']
+    },
+    {
+      name: 'full',
+      profiles: ['full'],
+      required: false,
+      impacts: null
+    }
+  ];
+  const unknown = planChecks(checks, 'standard', {
+    impactAware: true,
+    changedFiles: ['40-脚本/lib/shared.mjs'],
+    changeConfidence: 'actual'
+  });
+  assert.equal(unknown.effectiveProfile, 'full');
+  assert.equal(unknown.fallbackReason, 'unmapped-changed-files');
+  assert.deepEqual(unknown.checks.map((check) => check.name), ['static', 'full']);
+
+  const unavailable = planChecks(checks, 'standard', {
+    impactAware: true,
+    changedFiles: [],
+    changeConfidence: 'unavailable'
+  });
+  assert.equal(unavailable.effectiveProfile, 'full');
+  assert.equal(unavailable.fallbackReason, 'changed-files-unavailable');
+});
+
+test('manifests without impact-aware selection keep profile-only behavior', () => {
+  const checks = [
+    { name: 'one', profiles: ['standard'], required: false, impacts: ['one.mjs'] },
+    { name: 'two', profiles: ['standard'], required: false, impacts: ['two.mjs'] }
+  ];
+  const plan = planChecks(checks, 'standard', {
+    impactAware: false,
+    changedFiles: ['one.mjs'],
+    changeConfidence: 'actual'
+  });
+  assert.deepEqual(plan.checks.map((check) => check.name), ['one', 'two']);
+});
+
+test('manifest impact paths reject traversal and glob patterns', () => {
+  const issues = validateManifestChecks({
+    checkSelection: { impactAware: true },
+    checks: [{
+      name: 'invalid-impact',
+      command: 'node',
+      args: ['--test'],
+      impacts: ['../outside.mjs', '60-测试/*.mjs']
+    }]
+  });
+  assert.ok(issues.some((issue) => issue.location.endsWith('.impacts')));
 });

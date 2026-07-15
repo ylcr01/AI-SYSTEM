@@ -8,7 +8,7 @@ import {
   CHECK_PROFILES,
   manifestChecks,
   mergeProjectAndTemplateChecks,
-  selectChecks
+  planChecks
 } from './lib/check-plan.mjs';
 import { runCommandWithTail } from './lib/check-executor.mjs';
 import { findGitRoot, resolveContext } from './lib/registry.mjs';
@@ -63,6 +63,34 @@ function readManifest(manifestPath) {
   return null;
 }
 
+function gitPaths(root, gitArgs) {
+  const result = spawnSync('git', ['-C', root, ...gitArgs], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10000
+  });
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  return result.stdout.split('\0').filter(Boolean);
+}
+
+function discoverChangedFiles(root, baseRef) {
+  const reference = baseRef ? String(baseRef) : 'HEAD';
+  if (reference.startsWith('-') || /[\0\r\n]/.test(reference)) {
+    return { files: [], confidence: 'unavailable' };
+  }
+  const tracked = gitPaths(root, ['diff', '--relative', '--name-only', '-z', reference, '--']);
+  const untracked = gitPaths(root, ['ls-files', '--others', '--exclude-standard', '-z']);
+  if (!tracked || !untracked) {
+    return { files: [], confidence: 'unavailable' };
+  }
+  return {
+    files: [...new Set([...tracked, ...untracked])],
+    confidence: 'actual'
+  };
+}
+
 function resolveWindowsCommand(command) {
   const extension = path.extname(command).toLowerCase();
   if (extension === '.exe' || extension === '.com') {
@@ -106,7 +134,10 @@ function spawnCheck(check, options) {
 }
 
 function discoverChecks(root) {
-  const projectManifestPath = path.join(root, '.ai', 'manifest.json');
+  const checksManifestPath = path.join(root, '.ai', 'checks.json');
+  const projectManifestPath = fs.existsSync(checksManifestPath)
+    ? checksManifestPath
+    : path.join(root, '.ai', 'manifest.json');
   const templateManifestPath = context.templatePath && context.template?.knowledge?.manifest
     ? path.join(context.templatePath, context.template.knowledge.manifest)
     : null;
@@ -176,23 +207,33 @@ function discoverChecks(root) {
     ];
   }
   assertCheckSafety(checks ?? [], role, root);
-  const selected = selectChecks(checks ?? [], profile);
-  return { checks: selected, role };
+  const changes = discoverChangedFiles(root, args['base-ref']);
+  const plan = planChecks(checks ?? [], profile, {
+    impactAware: projectManifest?.checkSelection?.impactAware === true,
+    changedFiles: changes.files,
+    changeConfidence: changes.confidence
+  });
+  return { ...plan, role };
 }
 
 try {
   context = resolveContext({ cwd });
   gitRoot = context.gitRoot ?? findGitRoot(cwd) ?? cwd;
   checkRoot = context.modulePath ?? gitRoot;
-  const { checks, role } = discoverChecks(checkRoot);
+  const plan = discoverChecks(checkRoot);
+  const { checks, role } = plan;
   if (!args.execute) {
     console.log(JSON.stringify({
       mode: 'plan',
-      profile,
+      profile: plan.effectiveProfile,
+      requestedProfile: plan.requestedProfile,
       gitRoot,
       checkRoot,
       templateId: context.template?.id ?? null,
       role,
+      changedFiles: plan.changedFiles,
+      unmatchedFiles: plan.unmatchedFiles,
+      fallbackReason: plan.fallbackReason,
       checks,
       note: '添加 --execute 后才会运行外部仓库命令'
     }, null, 2));
@@ -230,11 +271,15 @@ try {
       && results.every((item) => item.status === 0 && !item.error);
     console.log(JSON.stringify({
       mode: 'execute',
-      profile,
+      profile: plan.effectiveProfile,
+      requestedProfile: plan.requestedProfile,
       gitRoot,
       checkRoot,
       templateId: context.template?.id ?? null,
       role,
+      changedFiles: plan.changedFiles,
+      unmatchedFiles: plan.unmatchedFiles,
+      fallbackReason: plan.fallbackReason,
       plannedChecks: checks.length,
       status: noChecks ? 'unavailable' : ok ? 'passed' : 'failed',
       reason: noChecks ? 'no-checks-for-profile' : null,

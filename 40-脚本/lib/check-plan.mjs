@@ -36,6 +36,18 @@ function unsafeOpsArgument(argument) {
     || /^[a-z][a-z0-9+.-]*:\/\//i.test(argument);
 }
 
+function validImpactPath(value) {
+  if (typeof value !== 'string' || !value || path.isAbsolute(value) || /^[A-Za-z]:/.test(value)) {
+    return false;
+  }
+  const normalized = value.replaceAll('\\', '/');
+  if (normalized.startsWith('/') || normalized.includes('*')) {
+    return false;
+  }
+  const segments = normalized.split('/').filter(Boolean);
+  return segments.length > 0 && segments.every((segment) => segment !== '.' && segment !== '..');
+}
+
 function validateOpsCheck(check, checkRoot) {
   const issues = [];
   if (!checkRoot || !fs.existsSync(checkRoot) || !fs.statSync(checkRoot).isDirectory()) {
@@ -119,6 +131,14 @@ export function validateManifestRoutes(manifest, options = {}) {
 export function validateManifestChecks(manifest, options = {}) {
   const issues = [];
   const role = options.role ?? manifest?.role ?? null;
+  if (manifest?.checkSelection !== undefined && (
+    !manifest.checkSelection
+    || typeof manifest.checkSelection !== 'object'
+    || Array.isArray(manifest.checkSelection)
+    || typeof manifest.checkSelection.impactAware !== 'boolean'
+  )) {
+    issues.push({ location: 'checkSelection', message: 'impactAware 必须是布尔值' });
+  }
   if (!manifest || !Object.hasOwn(manifest, 'checks')) {
     if (options.required) {
       issues.push({ location: 'checks', message: '必须声明检查命令' });
@@ -171,6 +191,14 @@ export function validateManifestChecks(manifest, options = {}) {
     if (check.required !== undefined && typeof check.required !== 'boolean') {
       issues.push({ location: location + '.required', message: '必须是布尔值' });
     }
+    if (check.impacts !== undefined && (
+      !Array.isArray(check.impacts)
+      || check.impacts.length === 0
+      || check.impacts.some((value) => !validImpactPath(value))
+      || new Set(check.impacts).size !== check.impacts.length
+    )) {
+      issues.push({ location: location + '.impacts', message: '必须是不重复的仓库内文件或目录前缀数组' });
+    }
   }
   return issues;
 }
@@ -191,7 +219,8 @@ export function manifestChecks(manifest, role = null, checkRoot = null) {
     args: check.args ?? [],
     profiles: check.profiles ?? null,
     sideEffect: check.sideEffect ?? null,
-    required: check.required ?? false
+    required: check.required ?? false,
+    impacts: check.impacts ?? null
   }));
 }
 
@@ -213,6 +242,70 @@ export function selectChecks(checks, profile) {
   return checks.filter((check) => {
     return !Array.isArray(check.profiles) || check.profiles.includes(profile);
   });
+}
+
+function normalizedChangedPath(value) {
+  return String(value).replaceAll('\\', '/').replace(/^\.\//, '');
+}
+
+function checkMatchesPath(check, changedFile) {
+  return Array.isArray(check.impacts) && check.impacts.some((impact) => {
+    const normalizedImpact = normalizedChangedPath(impact);
+    return normalizedImpact.endsWith('/')
+      ? changedFile.startsWith(normalizedImpact)
+      : changedFile === normalizedImpact;
+  });
+}
+
+export function planChecks(checks, requestedProfile, options = {}) {
+  const requestedChecks = selectChecks(checks, requestedProfile);
+  if (options.impactAware !== true || requestedProfile !== 'standard') {
+    return {
+      requestedProfile,
+      effectiveProfile: requestedProfile,
+      checks: requestedChecks,
+      changedFiles: [],
+      unmatchedFiles: [],
+      fallbackReason: null
+    };
+  }
+  if (options.changeConfidence !== 'actual' || !Array.isArray(options.changedFiles)) {
+    return {
+      requestedProfile,
+      effectiveProfile: 'full',
+      checks: selectChecks(checks, 'full'),
+      changedFiles: [],
+      unmatchedFiles: [],
+      fallbackReason: 'changed-files-unavailable'
+    };
+  }
+
+  const changedFiles = [...new Set(options.changedFiles.map(normalizedChangedPath).filter(Boolean))];
+  const unmatchedFiles = changedFiles.filter((filePath) => {
+    return !checks.some((check) => checkMatchesPath(check, filePath));
+  });
+  if (unmatchedFiles.length > 0) {
+    return {
+      requestedProfile,
+      effectiveProfile: 'full',
+      checks: selectChecks(checks, 'full'),
+      changedFiles,
+      unmatchedFiles,
+      fallbackReason: 'unmapped-changed-files'
+    };
+  }
+
+  const selected = requestedChecks.filter((check) => {
+    return check.required || changedFiles.some((filePath) => checkMatchesPath(check, filePath));
+  });
+  return {
+    requestedProfile,
+    effectiveProfile: requestedProfile,
+    checks: selected,
+    changedFiles,
+    unmatchedFiles: [],
+    fallbackReason: null
+  };
 }
 
 export function assertCheckSafety(checks, role = null, checkRoot = null) {

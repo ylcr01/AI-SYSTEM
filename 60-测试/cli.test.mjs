@@ -118,7 +118,7 @@ test('check planner rejects an unknown profile', () => {
   assert.match(result.stderr, /--profile/);
 });
 
-test('check execution reports unavailable instead of passing with zero selected checks', () => {
+test('system fast profile executes its required static check', () => {
   const result = run('run-checks.mjs', [
     '--cwd',
     SYSTEM_ROOT,
@@ -126,11 +126,13 @@ test('check execution reports unavailable instead of passing with zero selected 
     'fast',
     '--execute'
   ]);
-  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
-  assert.equal(output.ok, false);
-  assert.equal(output.status, 'unavailable');
-  assert.equal(output.reason, 'no-checks-for-profile');
+  assert.equal(output.ok, true);
+  assert.equal(output.status, 'passed');
+  assert.equal(output.profile, 'fast');
+  assert.equal(output.plannedChecks, 1);
+  assert.equal(output.results[0].name, 'system-static');
 });
 
 test('failed check summaries retain the planned total after early stop', () => {

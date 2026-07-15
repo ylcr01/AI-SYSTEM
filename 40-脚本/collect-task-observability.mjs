@@ -9,6 +9,7 @@ import {
   renderAggregateMarkdown,
   renderTaskMarkdown
 } from './lib/task-observability.mjs';
+import { linkTaskObservability } from './lib/task-run.mjs';
 
 const args = parseArgs(process.argv.slice(2));
 
@@ -102,7 +103,8 @@ try {
   const retries = numberValue('retries', turnId ? 3 : 0);
   const delayMs = numberValue('delay-ms', turnId ? 500 : 0);
   const systemRoot = path.resolve(optionalValue('system-root') ?? SYSTEM_ROOT);
-  const stateRoot = path.join(systemRoot, '80-运行状态', 'task-observability');
+  const runtimeRoot = path.join(systemRoot, '80-运行状态');
+  const stateRoot = path.join(runtimeRoot, 'task-observability');
   const reportRoot = path.join(systemRoot, '90-报告', 'task-observability');
   const tasksDirectory = path.join(stateRoot, 'tasks');
   const parsed = await readTranscriptWithRetry(transcriptPath, turnId, retries, delayMs);
@@ -111,6 +113,7 @@ try {
   }
 
   let appendedEvents = 0;
+  const taskRunLinks = [];
   for (const task of parsed.tasks) {
     task.source = {
       format: parsed.session.sourceFormat,
@@ -131,8 +134,21 @@ try {
     const eventWrite = appendEvents(eventPath, task, previous);
     task.collectionFingerprint = eventWrite.fingerprint;
     task.timing.observerOverheadMs = Number((performance.now() - started).toFixed(2));
+    const reportPath = path.join(reportRoot, 'tasks', task.turnId + '.md');
     safeWrite(taskPath, JSON.stringify(task, null, 2) + '\n');
-    safeWrite(path.join(reportRoot, 'tasks', task.turnId + '.md'), renderTaskMarkdown(task));
+    safeWrite(reportPath, renderTaskMarkdown(task));
+    try {
+      taskRunLinks.push(linkTaskObservability({
+        stateRoot: runtimeRoot,
+        observedTask: task,
+        reportPath: taskPath
+      }));
+    } catch (error) {
+      taskRunLinks.push({
+        linked: [],
+        skipped: [{ taskId: null, reason: error.message }]
+      });
+    }
     appendedEvents += eventWrite.appended;
   }
 
@@ -149,6 +165,8 @@ try {
     ok: true,
     transcript: transcriptPath,
     collectedTasks: parsed.tasks.map((task) => task.turnId),
+    linkedTaskRuns: taskRunLinks.flatMap((result) => result.linked),
+    skippedTaskRunLinks: taskRunLinks.flatMap((result) => result.skipped),
     appendedEvents,
     stateRoot,
     reportRoot,

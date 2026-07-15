@@ -201,6 +201,25 @@ function addEvent(task, type, source, confidence, occurredAt, payload = {}) {
   });
 }
 
+function taskRunFinishReference(input) {
+  const lifecycle = input.match(/task-lifecycle\.mjs[\s\S]{0,2000}?\bfinish\b[\s\S]{0,1000}?--task-id(?:=|\s+)[\\'"`]*([A-Za-z0-9._-]+)/i);
+  if (!lifecycle || !/^task-[A-Za-z0-9._-]+$/.test(lifecycle[1])) {
+    return null;
+  }
+  return {
+    action: 'finish',
+    taskId: lifecycle[1]
+  };
+}
+
+function outputConfirmsTaskRun(output, reference) {
+  if (!reference || reference.action !== 'finish') {
+    return false;
+  }
+  const taskId = reference.taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`["']taskId["']\\s*:\\s*["']${taskId}["']`).test(output);
+}
+
 function createTask(payload, occurredAt, session, baselineUsage) {
   const turnId = payload.turn_id;
   return {
@@ -250,6 +269,7 @@ function createTask(payload, occurredAt, session, baselineUsage) {
     fileReads: [],
     anomalies: [],
     limitations: [],
+    taskRunReferences: [],
     events: [],
     _eventTimes: [],
     _providerFinal: null
@@ -290,6 +310,16 @@ function pairToolOutput(task, payload, occurredAt) {
   call.status = outcome.status;
   call.exitCode = outcome.exitCode;
   call.output = outputStats;
+  if (call.status === 'completed' && outputConfirmsTaskRun(output, call._taskRunReference)) {
+    task.taskRunReferences.push({
+      taskId: call._taskRunReference.taskId,
+      action: call._taskRunReference.action,
+      callId: call.callId,
+      startedAt: call.startedAt,
+      completedAt: call.completedAt,
+      confidence: 'actual'
+    });
+  }
   addEvent(task, 'tool/completed', 'codex', 'actual', occurredAt, {
     callId: call.callId,
     name: call.name,
@@ -318,6 +348,7 @@ function addToolCall(task, payload, occurredAt, inputField) {
     isRead: isReadLikeTool(input, operations),
     isValidation: isValidationTool(input),
     isContextResolution: /build-context\.mjs/i.test(input),
+    _taskRunReference: taskRunFinishReference(input),
     _inputText: input
   };
   task.tools.push(call);
@@ -464,6 +495,7 @@ function finalizeTask(task) {
   );
   for (const tool of task.tools) {
     delete tool._inputText;
+    delete tool._taskRunReference;
   }
   delete task._eventTimes;
   delete task._providerFinal;

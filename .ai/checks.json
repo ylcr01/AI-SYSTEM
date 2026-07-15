@@ -1,0 +1,82 @@
+{
+  "checkSelection": {
+    "impactAware": true
+  },
+  "checks": [
+    {
+      "name": "system-static",
+      "command": "node",
+      "args": [
+        "40-脚本/check-system.mjs"
+      ],
+      "profiles": [
+        "fast",
+        "standard",
+        "full",
+        "release"
+      ],
+      "sideEffect": "none",
+      "required": true,
+      "impacts": [
+        ".gitignore",
+        "AGENTS.md",
+        "README.md",
+        "10-注册表/",
+        "20-能力模块/",
+        "30-知识库/",
+        "50-检查规则/",
+        "70-文档/"
+      ]
+    },
+    {
+      "name": "routing-tests",
+      "command": "node",
+      "args": [
+        "--test",
+        "60-测试/routing.test.mjs"
+      ],
+      "profiles": [
+        "standard"
+      ],
+      "sideEffect": "none",
+      "required": false,
+      "impacts": [
+        "40-脚本/lib/routing.mjs",
+        "60-测试/routing.test.mjs"
+      ]
+    },
+    {
+      "name": "observability-tests",
+      "command": "node",
+      "args": [
+        "--test",
+        "60-测试/observability.test.mjs"
+      ],
+      "profiles": [
+        "standard"
+      ],
+      "sideEffect": "none",
+      "required": false,
+      "impacts": [
+        "40-脚本/collect-task-observability.mjs",
+        "40-脚本/install-task-observer.mjs",
+        "40-脚本/task-observer-hook.mjs",
+        "40-脚本/lib/task-observability.mjs",
+        "60-测试/observability.test.mjs"
+      ]
+    },
+    {
+      "name": "system-full-tests",
+      "command": "node",
+      "args": [
+        "--test"
+      ],
+      "profiles": [
+        "full",
+        "release"
+      ],
+      "sideEffect": "none",
+      "required": false
+    }
+  ]
+}

@@ -171,6 +171,9 @@ function readChecks(options, task) {
   if (options.checkProfile) {
     args.push('--profile', options.checkProfile);
   }
+  if (task.baseline?.git?.head) {
+    args.push('--base-ref', task.baseline.git.head);
+  }
   if (options.checkTimeout) {
     args.push('--timeout', String(options.checkTimeout));
   }
@@ -210,6 +213,91 @@ function readObservability(stateRoot, turnId) {
     available: true,
     task
   };
+}
+
+function finishWithinReference(finishedAt, reference, toleranceMs = 2000) {
+  const finished = Date.parse(finishedAt);
+  const started = Date.parse(reference.startedAt);
+  const completed = Date.parse(reference.completedAt);
+  return Number.isFinite(finished)
+    && Number.isFinite(started)
+    && Number.isFinite(completed)
+    && finished >= started - toleranceMs
+    && finished <= completed + toleranceMs;
+}
+
+export function linkTaskObservability(options = {}) {
+  const observedTask = options.observedTask;
+  if (!observedTask?.turnId || !Array.isArray(observedTask.taskRunReferences)) {
+    return { linked: [], skipped: [] };
+  }
+  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
+  const referencesByTask = new Map();
+  for (const reference of observedTask.taskRunReferences) {
+    if (reference?.action !== 'finish' || reference.confidence !== 'actual') {
+      continue;
+    }
+    const references = referencesByTask.get(reference.taskId) ?? [];
+    references.push(reference);
+    referencesByTask.set(reference.taskId, references);
+  }
+  const sharedTurn = referencesByTask.size > 1;
+  const linked = [];
+  const skipped = [];
+
+  for (const [taskId, references] of referencesByTask) {
+    try {
+      const filePath = taskPath(stateRoot, taskId);
+      if (!fs.existsSync(filePath)) {
+        skipped.push({ taskId, reason: 'task-run-not-found' });
+        continue;
+      }
+      const task = readTask(filePath);
+      if (!TERMINAL_STATUSES.has(task.status) || !task.finishedAt) {
+        skipped.push({ taskId, reason: 'task-run-not-terminal' });
+        continue;
+      }
+      if (!references.some((reference) => finishWithinReference(task.finishedAt, reference))) {
+        skipped.push({ taskId, reason: 'finish-time-mismatch' });
+        continue;
+      }
+      const existingTurnId = task.observability?.turnId ?? null;
+      if (existingTurnId && existingTurnId !== observedTask.turnId) {
+        skipped.push({ taskId, reason: 'different-turn-already-linked' });
+        continue;
+      }
+      const durationMeasurement = existingTurnId === observedTask.turnId
+        ? task.observability?.durationMs ?? measurement()
+        : measurement();
+      const tokenMeasurement = existingTurnId === observedTask.turnId
+        ? task.observability?.providerTokens ?? measurement()
+        : measurement();
+      task.observability = {
+        ...task.observability,
+        turnId: observedTask.turnId,
+        reportPath: options.reportPath ?? task.observability?.reportPath ?? null,
+        durationMs: durationMeasurement,
+        providerTokens: tokenMeasurement
+      };
+      const alreadyRecorded = task.evidence?.some((item) => {
+        return item.type === 'observability' && item.taskId === observedTask.turnId;
+      });
+      if (!alreadyRecorded) {
+        task.evidence ??= [];
+        task.evidence.push({
+          type: 'observability',
+          taskId: observedTask.turnId,
+          confidence: 'actual',
+          scope: sharedTurn ? 'shared-turn' : 'turn-reference'
+        });
+      }
+      writeTask(filePath, task);
+      linked.push({ taskId, scope: sharedTurn ? 'shared-turn' : 'turn-reference' });
+    } catch (error) {
+      skipped.push({ taskId, reason: error.message });
+    }
+  }
+  return { linked, skipped };
 }
 
 function textDigest(value) {

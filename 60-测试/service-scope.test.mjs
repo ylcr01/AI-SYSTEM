@@ -303,6 +303,40 @@ test('metric V1 activation binds new roots without rewriting history', () => {
   ]);
   assert.equal(started.status, 0, started.stderr);
   assert.equal(JSON.parse(started.stdout).task.contractBinding.metricContractVersion, 'V1.0');
+  const taskGateFile = path.join(directory, 'task-gate.json');
+  fs.writeFileSync(taskGateFile, JSON.stringify({
+    context: {
+      goal: '验证正式 TaskRun 完成约束',
+      scope: ['测试仓库'],
+      behaviorChanges: [],
+      targetFiles: ['README.md']
+    },
+    signals: [],
+    assumptions: [],
+    questions: []
+  }));
+  const taskGate = run([
+    'gate', '--state-root', stateRoot, '--task-id', 'task-metric-bound',
+    '--gate-file', taskGateFile
+  ]);
+  assert.equal(taskGate.status, 0, taskGate.stderr);
+  const uncheckedFinish = run([
+    'finish', '--state-root', stateRoot, '--task-id', 'task-metric-bound',
+    '--status', 'completed', '--knowledge-decision', 'none'
+  ]);
+  assert.equal(uncheckedFinish.status, 1);
+  assert.match(uncheckedFinish.stderr, /正式 V1\.0 completed TaskRun 必须由生命周期内部执行检查/);
+  const stillRunning = run([
+    'show', '--state-root', stateRoot, '--task-id', 'task-metric-bound'
+  ]);
+  assert.equal(stillRunning.status, 0, stillRunning.stderr);
+  assert.equal(JSON.parse(stillRunning.stdout).task.status, 'running');
+  const pendingRoot = run([
+    'root-show', '--state-root', stateRoot, '--root-task-id', v1RootId
+  ]);
+  assert.equal(pendingRoot.status, 0, pendingRoot.stderr);
+  assert.equal(JSON.parse(pendingRoot.stdout).rootTask.outcome.taskRuns.pending, 1);
+  assert.equal(JSON.parse(pendingRoot.stdout).rootTask.outcome.taskRuns.statuses.completed, 0);
 
   const v2File = writeContract(directory, contract('scope-v2', '切换后的服务范围'));
   assert.equal(run(['scope-publish', '--scope-registry', registry, '--scope-file', v2File]).status, 0);

@@ -984,6 +984,11 @@ function finishTaskLocked(options = {}) {
   if (status === 'completed' && options.checksFile) {
     throw new Error('completed TaskRun 不能使用外部 checks-file，必须由生命周期内部执行检查');
   }
+  const formalV1 = task.contractBinding?.metricContractVersion === 'V1.0'
+    && task.contractBinding?.statisticalDefinitionVersion === 'V1.0';
+  if (status === 'completed' && formalV1 && !options.executeChecks) {
+    throw new Error('正式 V1.0 completed TaskRun 必须由生命周期内部执行检查，请传入 --execute-checks 和 --check-profile');
+  }
 
   const beforeChecks = status === 'completed' ? captureWorktreeTree(task) : null;
   if (status === 'completed') {

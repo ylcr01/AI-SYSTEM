@@ -180,7 +180,7 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs request-list
   node ./40-脚本/task-lifecycle.mjs gate --task-id <id> --gate-file <json>
   node ./40-脚本/task-lifecycle.mjs confirm --task-id <id> --decision-context-hash <hash> --decision approve|reject
-  node ./40-脚本/task-lifecycle.mjs finish --task-id <id> --status <status>
+  node ./40-脚本/task-lifecycle.mjs finish --task-id <id> --status <status> [--execute-checks --check-profile fast|standard|full|release]
   node ./40-脚本/task-lifecycle.mjs show --task-id <id>
 
 变更决策门禁:
@@ -193,8 +193,8 @@ RootTask 过渡约束:
   正式 start 只启动已经 accepted/in-scope 且冻结有效基线的 V1.0 RootTask。
   legacy-start 只用于启动迁移、修复和测试，不得作为普通任务入口，也不进入正式 V1.0 指标。
 
-finish 可选参数:
-  --execute-checks  # 使用时必须同时显式提供 --check-profile
+finish 参数:
+  --execute-checks  # 正式 V1.0 completed 必须使用，并同时显式提供 --check-profile
   --check-profile fast|standard|full|release
   --checks-file <run-checks-json>  # 仅用于 none/pending 或失败任务记录
   --turn-id <observability-turn-id>

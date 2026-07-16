@@ -1,4 +1,82 @@
 {
   "schemaVersion": 1,
-  "events": []
+  "events": [
+    {
+      "schemaVersion": 1,
+      "eventId": "scope-event-20260716064729876-e265fe79",
+      "sequence": 1,
+      "eventType": "scope.published",
+      "occurredAt": "2026-07-16T06:47:29.876Z",
+      "previousEventHash": null,
+      "data": {
+        "contract": {
+          "schemaVersion": 1,
+          "version": "personal-small-team-v1",
+          "summary": "个人和小团队在明确授权边界内完成可验证的软件工程工作",
+          "defaultDecision": "requires-review",
+          "rules": [
+            {
+              "id": "authorized-local-engineering",
+              "decision": "in-scope",
+              "description": "在用户明确目标和作用域内，对本地代码、配置、测试和必要文档执行可逆且可自动验证的软件工程修改"
+            },
+            {
+              "id": "read-only-engineering-analysis",
+              "decision": "in-scope",
+              "description": "对用户指定的软件工程资料、仓库和运行结果进行只读分析、评审、诊断和方案设计"
+            },
+            {
+              "id": "unapproved-external-write",
+              "decision": "out-of-scope",
+              "description": "没有针对具体环境和动作取得授权的生产、外部系统或第三方平台写入"
+            },
+            {
+              "id": "sensitive-or-irreversible-without-confirmation",
+              "decision": "out-of-scope",
+              "description": "没有用户专项确认的敏感数据处理、权限或安全策略变更、不可逆迁移和风险例外"
+            }
+          ]
+        },
+        "contractHash": "3a973db5970cbc24b6093665fa9711a2f8ce5852f63b9db8edcf5574c2381523"
+      },
+      "eventHash": "7fdf0fb07ea808af5b2afff4e799171695f14c8b704206ee18d54913e28be988"
+    },
+    {
+      "schemaVersion": 1,
+      "eventId": "scope-event-20260716064729981-ea8fadc4",
+      "sequence": 2,
+      "eventType": "scope.activated",
+      "occurredAt": "2026-07-16T06:47:29.982Z",
+      "previousEventHash": "7fdf0fb07ea808af5b2afff4e799171695f14c8b704206ee18d54913e28be988",
+      "data": {
+        "version": "personal-small-team-v1",
+        "contractHash": "3a973db5970cbc24b6093665fa9711a2f8ce5852f63b9db8edcf5574c2381523",
+        "approval": {
+          "taskId": "task-20260716064632842-9fac5cfe",
+          "decisionContextHash": "a7ef259e66f4bdef1bc34ba0df2d9300f67fb3fb6b82a412bf5a0c88c3d9f2b8"
+        }
+      },
+      "eventHash": "0bbe24d948d7d8f43b83dfbbaf883d4709285605a2acb3941ac0fa7ecae3aa01"
+    },
+    {
+      "schemaVersion": 1,
+      "eventId": "scope-event-20260716064730096-c4988984",
+      "sequence": 3,
+      "eventType": "metric.activated",
+      "occurredAt": "2026-07-16T06:47:30.098Z",
+      "previousEventHash": "0bbe24d948d7d8f43b83dfbbaf883d4709285605a2acb3941ac0fa7ecae3aa01",
+      "data": {
+        "metricContractVersion": "V1.0",
+        "statisticalDefinitionVersion": "V1.0",
+        "authorityBaselineHash": "1c8184a9371e244b7558ce3812e364e8941b7280a25eb47629735cd9869c231c",
+        "serviceScopeVersion": "personal-small-team-v1",
+        "serviceScopeContractHash": "3a973db5970cbc24b6093665fa9711a2f8ce5852f63b9db8edcf5574c2381523",
+        "approval": {
+          "taskId": "task-20260716064632842-9fac5cfe",
+          "decisionContextHash": "a7ef259e66f4bdef1bc34ba0df2d9300f67fb3fb6b82a412bf5a0c88c3d9f2b8"
+        }
+      },
+      "eventHash": "655d02daad5b5625b16a7ce878bfa16c3d54aaa8f659586ba939b1c3fdacefb5"
+    }
+  ]
 }

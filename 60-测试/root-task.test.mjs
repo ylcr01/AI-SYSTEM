@@ -87,9 +87,10 @@ test('RootTask creates a bounded legacy record without activating V1.0', () => {
   ]);
   assert.equal(secret.status, 1);
   assert.match(secret.stderr, /疑似凭据/);
+  assert.equal(fs.existsSync(path.join(stateRoot, 'root-tasks', 'root-secret')), false);
 });
 
-test('TaskRun links to one RootTask while unbound starts remain compatible', () => {
+test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-link-'));
   createRoot(stateRoot);
 
@@ -127,18 +128,70 @@ test('TaskRun links to one RootTask while unbound starts remain compatible', () 
   assert.deepEqual(rootTask.taskRunIds, ['task-root-link-a', 'task-root-link-b']);
   assert.equal(rootTask.eventCount, 3);
 
-  const unbound = run([
+  const automaticIntent = '  验证默认 RootTask   入口  ';
+  const automatic = run([
     'start',
     '--state-root', stateRoot,
     '--cwd', SYSTEM_ROOT,
-    '--task-id', 'task-unbound-compatible',
-    '--intent', '验证旧入口兼容',
+    '--task-id', 'task-default-root',
+    '--intent', automaticIntent,
     '--task-type', 'system'
   ]);
-  assert.equal(unbound.status, 0, unbound.stderr);
-  const unboundTask = JSON.parse(unbound.stdout).task;
-  assert.equal(unboundTask.rootTaskId, null);
-  assert.equal(unboundTask.contractBinding.confidence, 'unavailable');
+  assert.equal(automatic.status, 0, automatic.stderr);
+  const automaticTask = JSON.parse(automatic.stdout).task;
+  assert.match(automaticTask.rootTaskId, /^root-/);
+  assert.equal(automaticTask.contractBinding.metricContractVersion, 'legacy/unavailable');
+  assert.equal(automaticTask.contractBinding.confidence, 'actual');
+  const automaticRootResult = run([
+    'root-show',
+    '--state-root', stateRoot,
+    '--root-task-id', automaticTask.rootTaskId
+  ]);
+  assert.equal(automaticRootResult.status, 0, automaticRootResult.stderr);
+  const automaticRoot = JSON.parse(automaticRootResult.stdout).rootTask;
+  assert.equal(automaticRoot.summary, '验证默认 RootTask 入口');
+  assert.equal(automaticRoot.sourceReference, 'task-lifecycle:' + automaticTask.rootTaskId);
+  assert.equal(automaticRoot.contentHash, hash(
+    'root-task-summary-v1\0' + automaticRoot.summary
+  ));
+  assert.deepEqual(automaticRoot.taskRunIds, ['task-default-root']);
+  assert.equal(automaticRoot.eventCount, 2);
+
+  const rootCountBeforeDuplicate = fs.readdirSync(path.join(stateRoot, 'root-tasks')).length;
+  const duplicateTask = run([
+    'start',
+    '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-default-root',
+    '--intent', '重复 TaskRun 不应遗留 RootTask',
+    '--task-type', 'system'
+  ]);
+  assert.equal(duplicateTask.status, 1);
+  assert.match(duplicateTask.stderr, /TaskRun 已存在/);
+  assert.equal(
+    fs.readdirSync(path.join(stateRoot, 'root-tasks')).length,
+    rootCountBeforeDuplicate
+  );
+
+  const rejectedRoot = run([
+    'start',
+    '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-rejected-root',
+    '--intent', '修复 token=plain-text-secret',
+    '--task-type', 'system'
+  ]);
+  assert.equal(rejectedRoot.status, 1);
+  assert.match(rejectedRoot.stderr, /疑似凭据/);
+  assert.equal(fs.existsSync(path.join(
+    stateRoot,
+    'task-run-events',
+    'task-rejected-root'
+  )), false);
+  assert.equal(
+    fs.readdirSync(path.join(stateRoot, 'root-tasks')).length,
+    rootCountBeforeDuplicate
+  );
 
   const missing = run([
     'start',

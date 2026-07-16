@@ -147,7 +147,7 @@ function printHelp() {
 
 RootTask 过渡约束:
   root-create 只建立 legacy/unavailable 基础记录，不激活指标契约 V1.0 正式样本。
-  start 可用 --root-task-id 关联已有 RootTask；不提供时保持现有 TaskRun 行为。
+  start 默认按目标创建 RootTask；同一用户目标的后续 TaskRun 用 --root-task-id 显式复用。
 
 finish 可选参数:
   --execute-checks  # 使用时必须同时显式提供 --check-profile

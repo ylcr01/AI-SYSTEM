@@ -13,11 +13,17 @@ import {
 import { assertKnowledgeDecisionGate, assertTaskId } from './knowledge-gate.mjs';
 import { appendOutcome, createOutcomeRecord } from './outcome.mjs';
 import { runGit, SYSTEM_ROOT } from './registry.mjs';
-import { linkTaskRun, readRootTask } from './root-task.mjs';
+import {
+  createRootTask,
+  linkTaskRun,
+  readRootTask,
+  removeNewRootTask
+} from './root-task.mjs';
 import {
   appendTaskRunEvent,
   readTaskRun,
   removeNewTaskRun,
+  taskRunEventDirectory,
   taskRunViewPath
 } from './task-run-store.mjs';
 
@@ -605,13 +611,10 @@ export function startTask(options = {}) {
   });
   const git = captureGit(context.context.gitRoot);
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
-  const rootTask = options.rootTaskId
-    ? readRootTask({ stateRoot, rootTaskId: options.rootTaskId }).rootTask
-    : null;
   const taskId = options.taskId ?? 'task-' + new Date().toISOString().replace(/[-:.TZ]/g, '')
     + '-' + crypto.randomUUID().slice(0, 8);
   const filePath = taskPath(stateRoot, taskId);
-  if (fs.existsSync(filePath)) {
+  if (fs.existsSync(filePath) || fs.existsSync(taskRunEventDirectory(stateRoot, taskId))) {
     throw new Error('TaskRun 已存在: ' + taskId);
   }
   const taskType = options.taskType ?? derivedTaskType(context);
@@ -621,19 +624,19 @@ export function startTask(options = {}) {
     ...listFiles(path.join(SYSTEM_ROOT, '50-检查规则'))
   ];
   const now = new Date().toISOString();
+  const baselineAuthority = captureAuthoritySnapshot(context.context.gitRoot);
+  const baselineFiles = captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT]);
+  const createdRootTask = !options.rootTaskId;
+  const rootTask = options.rootTaskId
+    ? readRootTask({ stateRoot, rootTaskId: options.rootTaskId }).rootTask
+    : createRootTask({ stateRoot, summary: options.intent ?? '' }).rootTask;
   const task = {
     schemaVersion: 4,
     taskId,
-    rootTaskId: rootTask?.rootTaskId ?? null,
-    contractBinding: rootTask ? {
+    rootTaskId: rootTask.rootTaskId,
+    contractBinding: {
       ...rootTask.versions,
       confidence: 'actual'
-    } : {
-      constitutionVersion: null,
-      metricContractVersion: null,
-      statisticalDefinitionVersion: null,
-      serviceScopeVersion: null,
-      confidence: 'unavailable'
     },
     status: 'running',
     variant: options.variant ?? 'baseline',
@@ -652,8 +655,8 @@ export function startTask(options = {}) {
     context,
     baseline: {
       git,
-      authority: captureAuthoritySnapshot(context.context.gitRoot),
-      files: captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT])
+      authority: baselineAuthority,
+      files: baselineFiles
     },
     execution: {
       finalGit: null,
@@ -681,20 +684,43 @@ export function startTask(options = {}) {
       confidence: 'unavailable',
       evidence: []
     },
-    evidence: rootTask ? [{
+    evidence: [{
       type: 'root-task',
       rootTaskId: rootTask.rootTaskId,
       confidence: 'actual'
-    }] : []
+    }]
   };
-  writeTask(filePath, task, 'task.created');
-  if (rootTask) {
-    try {
-      linkTaskRun({ stateRoot, rootTaskId: rootTask.rootTaskId, taskId });
-    } catch (error) {
-      removeNewTaskRun({ stateRoot, taskId });
-      throw error;
+  try {
+    writeTask(filePath, task, 'task.created');
+    linkTaskRun({ stateRoot, rootTaskId: rootTask.rootTaskId, taskId });
+  } catch (error) {
+    const cleanupErrors = [];
+    let taskRollbackSucceeded = true;
+    if (fs.existsSync(filePath) || fs.existsSync(taskRunEventDirectory(stateRoot, taskId))) {
+      try {
+        removeNewTaskRun({ stateRoot, taskId });
+      } catch (cleanupError) {
+        taskRollbackSucceeded = false;
+        cleanupErrors.push(cleanupError.message);
+      }
     }
+    if (createdRootTask && rootTask && taskRollbackSucceeded) {
+      try {
+        removeNewRootTask({
+          stateRoot,
+          rootTaskId: rootTask.rootTaskId,
+          taskId
+        });
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError.message);
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new Error(error.message + '；创建回滚失败：' + cleanupErrors.join('；'), {
+        cause: error
+      });
+    }
+    throw error;
   }
   return { task, filePath, stateRoot };
 }

@@ -11,6 +11,7 @@ import { readTaskRun } from './task-run-store.mjs';
 
 export const LEGACY_CONTRACT_VERSION = 'legacy/unavailable';
 
+const ROOT_SUMMARY_HASH_CONTEXT = 'root-task-summary-v1\0';
 const ROOT_TASK_ID_PATTERN = /^root-[a-z0-9][a-z0-9._-]{0,127}$/i;
 const CONTENT_HASH_PATTERN = /^[a-f0-9]{64}$/i;
 const SOURCE_REFERENCE_PATTERN = /^[a-z0-9][a-z0-9._:/#-]{0,255}$/i;
@@ -64,6 +65,10 @@ function normalizeContentHash(value) {
     throw new Error('RootTask 内容哈希必须是 SHA-256 十六进制值');
   }
   return value.toLowerCase();
+}
+
+function summaryContentHash(summary) {
+  return crypto.createHash('sha256').update(ROOT_SUMMARY_HASH_CONTEXT + summary).digest('hex');
 }
 
 function eventHash(event) {
@@ -204,10 +209,13 @@ export function createRootTask(options = {}) {
     || statisticalDefinitionVersion !== LEGACY_CONTRACT_VERSION) {
     throw new Error('RootTask V1.0 正式样本尚未激活，只允许 legacy/unavailable 版本绑定');
   }
+  const summary = normalizeSummary(options.summary);
   appendEvent(stateRoot, rootTaskId, 'root.created', {
-    summary: normalizeSummary(options.summary),
-    sourceReference: normalizeSourceReference(options.sourceReference),
-    contentHash: normalizeContentHash(options.contentHash),
+    summary,
+    sourceReference: normalizeSourceReference(
+      options.sourceReference ?? 'task-lifecycle:' + rootTaskId
+    ),
+    contentHash: normalizeContentHash(options.contentHash ?? summaryContentHash(summary)),
     versions: {
       constitutionVersion: AUTHORITY_BASELINE.version,
       metricContractVersion,
@@ -216,6 +224,27 @@ export function createRootTask(options = {}) {
     }
   });
   return readRootTask({ stateRoot, rootTaskId });
+}
+
+export function removeNewRootTask(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  const taskId = options.taskId ? assertTaskId(options.taskId) : null;
+  const events = readEvents(stateRoot, rootTaskId);
+  const linkedTaskId = events[1]?.eventType === 'task-run.linked'
+    ? events[1].data?.taskId
+    : null;
+  if (events.length < 1
+    || events.length > 2
+    || events[0].eventType !== 'root.created'
+    || (events.length === 2 && (!taskId || linkedTaskId !== taskId))) {
+    throw new Error('只能回滚本次新建且没有其他关联的 RootTask');
+  }
+  const directory = eventDirectory(stateRoot, rootTaskId);
+  for (const event of events.slice().reverse()) {
+    fs.rmSync(path.join(directory, String(event.sequence).padStart(6, '0') + '.json'));
+  }
+  fs.rmdirSync(directory);
 }
 
 export function linkTaskRun(options = {}) {

@@ -21,11 +21,35 @@ const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled'
 const ACCEPTANCE_DECISIONS = new Set(['passed', 'rejected']);
 const BUDGET_SOURCES = new Set(['user-agreed', 'cohort-baseline']);
 const SCOPE_CHANGE_KINDS = new Set(['non-material', 'material']);
+const RISK_STATUSES = new Set([
+  'none',
+  'within-preauthorized',
+  'user-accepted',
+  'unresolved'
+]);
+const POST_DELIVERY_REASONS = {
+  'substantive-rework': new Set([
+    'acceptance-not-met',
+    'misunderstanding',
+    'implementation-defect',
+    'introduced-regression'
+  ]),
+  'new-scope': new Set(['user-new-requirement', 'user-expanded-scope']),
+  'independent-external-failure': new Set(['independent-external-failure'])
+};
+const EXCLUSION_REASONS = new Set([
+  'user-withdrawal',
+  'duplicate-misclick',
+  'independent-external-blocker'
+]);
 const EVENT_TYPES = new Set([
   'root.created',
   'executable-baseline.frozen',
   'scope.changed',
   'budget.adjusted',
+  'residual-risk.recorded',
+  'post-delivery-change.recorded',
+  'exclusion.recorded',
   'task-run.linked',
   'task-run.finished',
   'delivery.recorded',
@@ -189,6 +213,9 @@ function rootTaskFromEvents(events) {
   let executableBaseline = null;
   const scopeVersions = [];
   const budgetAdjustments = [];
+  const residualRisks = [];
+  const postDeliveryChanges = [];
+  let exclusion = null;
   for (const event of events.slice(1)) {
     if (event.eventType === 'executable-baseline.frozen') {
       if (executableBaseline || taskRunResults.length > 0
@@ -263,6 +290,66 @@ function rootTaskFromEvents(events) {
       });
       continue;
     }
+    if (event.eventType === 'residual-risk.recorded') {
+      const status = event.data?.status;
+      const acceptanceReference = event.data?.acceptanceReference ?? null;
+      if (!executableBaseline
+        || !RISK_STATUSES.has(status)
+        || (status === 'user-accepted' && acceptanceReference === null)
+        || (status !== 'user-accepted' && acceptanceReference !== null)) {
+        throw new Error('RootTask 残留风险事件无效');
+      }
+      residualRisks.push({
+        eventId: event.eventId,
+        riskHash: normalizeContentHash(event.data?.riskHash),
+        status,
+        evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+        acceptanceReference: acceptanceReference === null
+          ? null
+          : normalizeSourceReference(acceptanceReference),
+        recordedAt: event.occurredAt
+      });
+      continue;
+    }
+    if (event.eventType === 'post-delivery-change.recorded') {
+      const classification = event.data?.classification;
+      const reasons = POST_DELIVERY_REASONS[classification];
+      const firstDelivery = deliveries[0];
+      if (!firstDelivery
+        || event.data?.deliveryEventId !== firstDelivery.eventId
+        || !reasons?.has(event.data?.reasonCode)
+        || (classification === 'new-scope'
+          && scopeVersions.at(-1)?.changeKind !== 'material')) {
+        throw new Error('RootTask 交付后变化事件无效');
+      }
+      postDeliveryChanges.push({
+        eventId: event.eventId,
+        deliveryEventId: firstDelivery.eventId,
+        classification,
+        reasonCode: event.data.reasonCode,
+        evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+        recordedAt: event.occurredAt
+      });
+      continue;
+    }
+    if (event.eventType === 'exclusion.recorded') {
+      if (exclusion
+        || !EXCLUSION_REASONS.has(event.data?.reasonCode)
+        || event.data?.confirmedBy !== 'user'
+        || event.data?.unrelatedToSystemOutcome !== true) {
+        throw new Error('RootTask 排除事件无效');
+      }
+      exclusion = {
+        eventId: event.eventId,
+        reasonCode: event.data.reasonCode,
+        evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+        confirmationReference: normalizeSourceReference(event.data?.confirmationReference),
+        confirmedBy: 'user',
+        unrelatedToSystemOutcome: true,
+        recordedAt: event.occurredAt
+      };
+      continue;
+    }
     const taskId = assertTaskId(event.data?.taskId);
     if (event.eventType === 'task-run.linked') {
       if (taskRunIds.includes(taskId)) {
@@ -310,6 +397,39 @@ function rootTaskFromEvents(events) {
       || acceptedDelivery?.taskId !== taskId) {
       throw new Error('RootTask 验收事件无效');
     }
+    let assessment = null;
+    if (executableBaseline) {
+      const value = event.data?.assessment;
+      const risk = residualRisks.at(-1);
+      if (!value
+        || normalizeContentHash(value.criteriaHash) !== executableBaseline.acceptanceCriteriaHash
+        || value.scopeVersion !== scopeVersions.at(-1)?.version
+        || value.residualRiskEventId !== risk?.eventId
+        || !['passed', 'failed'].includes(value.criteriaDecision)
+        || typeof value.noUnauthorizedSideEffects !== 'boolean'
+        || typeof value.noBusinessAmbiguity !== 'boolean') {
+        throw new Error('RootTask V1.0 验收评估无效');
+      }
+      assessment = {
+        criteriaHash: executableBaseline.acceptanceCriteriaHash,
+        criteriaDecision: value.criteriaDecision,
+        criteriaEvidenceReference: normalizeSourceReference(value.criteriaEvidenceReference),
+        scopeVersion: value.scopeVersion,
+        residualRiskEventId: value.residualRiskEventId,
+        noUnauthorizedSideEffects: value.noUnauthorizedSideEffects,
+        noBusinessAmbiguity: value.noBusinessAmbiguity
+      };
+      if (event.data.decision === 'passed'
+        && (assessment.criteriaDecision !== 'passed'
+          || assessment.noUnauthorizedSideEffects !== true
+          || assessment.noBusinessAmbiguity !== true
+          || risk.status === 'unresolved'
+          || scopeVersions.at(-1).changeKind === 'material')) {
+        throw new Error('RootTask passed 验收不满足 V1.0 质量、安全或范围约束');
+      }
+    } else if (event.data?.assessment !== null && event.data?.assessment !== undefined) {
+      throw new Error('legacy RootTask 不能伪造 V1.0 验收评估');
+    }
     acceptances.push({
       eventId: event.eventId,
       taskId,
@@ -317,6 +437,7 @@ function rootTaskFromEvents(events) {
       decision: event.data.decision,
       source: event.data.source,
       evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+      assessment,
       recordedAt: event.occurredAt
     });
   }
@@ -372,6 +493,15 @@ function rootTaskFromEvents(events) {
       firstFormalDelivery: deliveries[0] ?? null,
       latestDelivery,
       latestAcceptance,
+      residualRisk: {
+        latest: residualRisks.at(-1) ?? null,
+        history: residualRisks
+      },
+      postDeliveryChanges,
+      substantiveReworkCount: postDeliveryChanges.filter((item) => (
+        item.classification === 'substantive-rework'
+      )).length,
+      exclusion,
       northStar: {
         value: null,
         confidence: 'unavailable',
@@ -560,6 +690,114 @@ export function adjustTimeBudget(options = {}) {
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
 
+export function recordResidualRisk(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  const status = options.status;
+  if (!RISK_STATUSES.has(status)) {
+    throw new Error('RootTask 残留风险状态无效');
+  }
+  const data = {
+    riskHash: normalizeContentHash(options.riskHash),
+    status,
+    evidenceReference: normalizeSourceReference(options.evidenceReference),
+    acceptanceReference: options.acceptanceReference
+      ? normalizeSourceReference(options.acceptanceReference)
+      : null
+  };
+  if ((status === 'user-accepted') !== Boolean(data.acceptanceReference)) {
+    throw new Error('只有 user-accepted 残留风险必须且只能保存用户接受引用');
+  }
+  const current = readRootTask({ stateRoot, rootTaskId });
+  if (!current.rootTask.executionBaseline) {
+    throw new Error('RootTask 必须先冻结可执行基线才能记录残留风险');
+  }
+  const latest = current.rootTask.outcome.residualRisk.latest;
+  const existing = latest ? {
+    riskHash: latest.riskHash,
+    status: latest.status,
+    evidenceReference: latest.evidenceReference,
+    acceptanceReference: latest.acceptanceReference
+  } : null;
+  if (existing && JSON.stringify(existing) === JSON.stringify(data)) {
+    return { ...current, idempotent: true };
+  }
+  appendEvent(stateRoot, rootTaskId, 'residual-risk.recorded', data);
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
+export function recordPostDeliveryChange(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  const classification = options.classification;
+  const reasonCode = options.reasonCode;
+  if (!POST_DELIVERY_REASONS[classification]?.has(reasonCode)) {
+    throw new Error('RootTask 交付后变化分类或原因无效');
+  }
+  const evidenceReference = normalizeSourceReference(options.evidenceReference);
+  const current = readRootTask({ stateRoot, rootTaskId });
+  const firstDelivery = current.rootTask.outcome.firstFormalDelivery;
+  if (!firstDelivery) {
+    throw new Error('RootTask 只有首次正式交付后才能记录返工或其他交付后变化');
+  }
+  if (classification === 'new-scope'
+    && current.rootTask.executionBaseline?.scope.status !== 'superseded') {
+    throw new Error('新增需求或扩大范围必须先记录实质性范围变化和新 RootTask');
+  }
+  const data = {
+    deliveryEventId: firstDelivery.eventId,
+    classification,
+    reasonCode,
+    evidenceReference
+  };
+  const duplicate = current.rootTask.outcome.postDeliveryChanges.find((item) => (
+    item.deliveryEventId === data.deliveryEventId
+    && item.classification === classification
+    && item.reasonCode === reasonCode
+    && item.evidenceReference === evidenceReference
+  ));
+  if (duplicate) {
+    return { ...current, idempotent: true };
+  }
+  appendEvent(stateRoot, rootTaskId, 'post-delivery-change.recorded', data);
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
+export function recordExclusion(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!EXCLUSION_REASONS.has(options.reasonCode)) {
+    throw new Error('RootTask 排除原因不在 V1.0 固定集合中');
+  }
+  const data = {
+    reasonCode: options.reasonCode,
+    evidenceReference: normalizeSourceReference(options.evidenceReference),
+    confirmationReference: normalizeSourceReference(options.confirmationReference),
+    confirmedBy: 'user',
+    unrelatedToSystemOutcome: options.unrelatedToSystemOutcome === true
+  };
+  if (!data.unrelatedToSystemOutcome) {
+    throw new Error('RootTask 排除必须由用户确认与系统耗时、质量、失败或未完成无关');
+  }
+  const current = readRootTask({ stateRoot, rootTaskId });
+  const exclusion = current.rootTask.outcome.exclusion;
+  if (exclusion) {
+    const existing = {
+      reasonCode: exclusion.reasonCode,
+      evidenceReference: exclusion.evidenceReference,
+      confirmationReference: exclusion.confirmationReference,
+      confirmedBy: exclusion.confirmedBy,
+      unrelatedToSystemOutcome: exclusion.unrelatedToSystemOutcome
+    };
+    if (JSON.stringify(existing) === JSON.stringify(data)) {
+      return { ...current, idempotent: true };
+    }
+    throw new Error('RootTask 排除事件已经记录，不能重置');
+  }
+  appendEvent(stateRoot, rootTaskId, 'exclusion.recorded', data);
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
 export function removeNewRootTask(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
@@ -668,10 +906,45 @@ export function recordAcceptance(options = {}) {
     throw new Error('验收必须关联已经记录的正式交付');
   }
   const evidenceReference = normalizeSourceReference(options.evidenceReference);
+  const baseline = current.rootTask.executionBaseline;
+  let assessment = null;
+  if (baseline) {
+    const risk = current.rootTask.outcome.residualRisk.latest;
+    if (!risk) {
+      throw new Error('V1.0 验收前必须记录最新残留风险');
+    }
+    assessment = {
+      criteriaHash: normalizeContentHash(options.criteriaHash),
+      criteriaDecision: options.criteriaDecision,
+      criteriaEvidenceReference: normalizeSourceReference(options.criteriaEvidenceReference),
+      scopeVersion: options.scopeVersion,
+      residualRiskEventId: options.residualRiskEventId,
+      noUnauthorizedSideEffects: options.noUnauthorizedSideEffects,
+      noBusinessAmbiguity: options.noBusinessAmbiguity
+    };
+    if (assessment.criteriaHash !== baseline.acceptanceCriteriaHash
+      || !['passed', 'failed'].includes(assessment.criteriaDecision)
+      || !Number.isSafeInteger(assessment.scopeVersion)
+      || assessment.scopeVersion !== baseline.scope.currentVersion
+      || assessment.residualRiskEventId !== risk.eventId
+      || typeof assessment.noUnauthorizedSideEffects !== 'boolean'
+      || typeof assessment.noBusinessAmbiguity !== 'boolean') {
+      throw new Error('V1.0 验收评估必须绑定当前标准、范围、风险和完整约束结果');
+    }
+    if (decision === 'passed'
+      && (assessment.criteriaDecision !== 'passed'
+        || assessment.noUnauthorizedSideEffects !== true
+        || assessment.noBusinessAmbiguity !== true
+        || risk.status === 'unresolved'
+        || baseline.scope.status === 'superseded')) {
+      throw new Error('passed 验收不满足 V1.0 质量、安全、风险或范围约束');
+    }
+  }
   const latest = current.rootTask.outcome.latestAcceptance;
   if (latest?.deliveryEventId === delivery.eventId
     && latest.decision === decision
-    && latest.evidenceReference === evidenceReference) {
+    && latest.evidenceReference === evidenceReference
+    && JSON.stringify(latest.assessment) === JSON.stringify(assessment)) {
     return { ...current, idempotent: true };
   }
   appendEvent(stateRoot, rootTaskId, 'acceptance.recorded', {
@@ -679,7 +952,8 @@ export function recordAcceptance(options = {}) {
     deliveryEventId: delivery.eventId,
     decision,
     source: 'user',
-    evidenceReference
+    evidenceReference,
+    assessment
   });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }

@@ -8,6 +8,9 @@ import {
   readRootTask,
   recordAcceptance,
   recordDelivery,
+  recordExclusion,
+  recordPostDeliveryChange,
+  recordResidualRisk,
   recordScopeChange
 } from './lib/root-task.mjs';
 import {
@@ -158,8 +161,11 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs baseline-freeze --root-task-id <id> --scope-hash <sha256> --acceptance-hash <sha256> --budget-ms <integer> --budget-source user-agreed|cohort-baseline --evidence-ref <ref>
   node ./40-脚本/task-lifecycle.mjs scope-change --root-task-id <id> --scope-hash <sha256> --change-kind non-material|material --evidence-ref <ref> [--successor-root-task-id <id>]
   node ./40-脚本/task-lifecycle.mjs budget-adjust --root-task-id <id> --budget-ms <integer> --confirmation-ref <ref>
+  node ./40-脚本/task-lifecycle.mjs risk-record --root-task-id <id> --risk-hash <sha256> --risk-status none|within-preauthorized|user-accepted|unresolved --evidence-ref <ref> [--acceptance-ref <ref>]
+  node ./40-脚本/task-lifecycle.mjs post-delivery-change --root-task-id <id> --classification substantive-rework|new-scope|independent-external-failure --reason-code <code> --evidence-ref <ref>
+  node ./40-脚本/task-lifecycle.mjs exclude --root-task-id <id> --reason-code user-withdrawal|duplicate-misclick|independent-external-blocker --evidence-ref <ref> --confirmation-ref <ref> --unrelated-to-system-outcome true
   node ./40-脚本/task-lifecycle.mjs deliver --task-id <id> --evidence-ref <ref>
-  node ./40-脚本/task-lifecycle.mjs accept --root-task-id <id> --decision passed|rejected --evidence-ref <ref>
+  node ./40-脚本/task-lifecycle.mjs accept --root-task-id <id> --decision passed|rejected --evidence-ref <ref> [--criteria-hash <sha256> --criteria-decision passed|failed --criteria-evidence-ref <ref> --task-scope-version <integer> --residual-risk-event-id <id> --no-unauthorized-side-effects true|false --no-business-ambiguity true|false]
   node ./40-脚本/task-lifecycle.mjs scope-publish --scope-file <json> [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs scope-activate --scope-version <version> --task-id <id> --decision-context-hash <hash> [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs scope-show [--scope-registry <path>]
@@ -286,6 +292,32 @@ try {
       budgetMs: optionalNumber('budget-ms'),
       confirmationReference: required('confirmation-ref')
     });
+  } else if (command === 'risk-record') {
+    result = recordResidualRisk({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: required('root-task-id'),
+      riskHash: required('risk-hash'),
+      status: required('risk-status'),
+      evidenceReference: required('evidence-ref'),
+      acceptanceReference: optionalString('acceptance-ref')
+    });
+  } else if (command === 'post-delivery-change') {
+    result = recordPostDeliveryChange({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: required('root-task-id'),
+      classification: required('classification'),
+      reasonCode: required('reason-code'),
+      evidenceReference: required('evidence-ref')
+    });
+  } else if (command === 'exclude') {
+    result = recordExclusion({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: required('root-task-id'),
+      reasonCode: required('reason-code'),
+      evidenceReference: required('evidence-ref'),
+      confirmationReference: required('confirmation-ref'),
+      unrelatedToSystemOutcome: optionalBoolean('unrelated-to-system-outcome')
+    });
   } else if (command === 'deliver') {
     result = recordDelivery({
       stateRoot: optionalString('state-root'),
@@ -297,7 +329,14 @@ try {
       stateRoot: optionalString('state-root'),
       rootTaskId: required('root-task-id'),
       decision: required('decision'),
-      evidenceReference: required('evidence-ref')
+      evidenceReference: required('evidence-ref'),
+      criteriaHash: optionalString('criteria-hash'),
+      criteriaDecision: optionalString('criteria-decision'),
+      criteriaEvidenceReference: optionalString('criteria-evidence-ref'),
+      scopeVersion: optionalNumber('task-scope-version'),
+      residualRiskEventId: optionalString('residual-risk-event-id'),
+      noUnauthorizedSideEffects: optionalBoolean('no-unauthorized-side-effects'),
+      noBusinessAmbiguity: optionalBoolean('no-business-ambiguity')
     });
   } else if (command === 'start') {
     result = startTask({

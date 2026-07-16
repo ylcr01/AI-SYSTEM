@@ -466,6 +466,176 @@ test('executable baseline cannot be frozen after TaskRun outcome is known', () =
   assert.match(late.stderr, /不能事后冻结/);
 });
 
+test('V1 acceptance binds criteria, residual risk and post-delivery change evidence', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-acceptance-v1-'));
+  const started = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-acceptance-v1', '--intent', '按冻结标准交付并验收',
+    '--task-type', 'system'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  const task = JSON.parse(started.stdout).task;
+  const criteriaHash = hash('V1 acceptance criteria');
+  const frozen = run([
+    'baseline-freeze', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--scope-hash', hash('V1 accepted scope'),
+    '--acceptance-hash', criteriaHash,
+    '--budget-ms', '600000', '--budget-source', 'user-agreed',
+    '--evidence-ref', 'codex:v1-baseline'
+  ]);
+  assert.equal(frozen.status, 0, frozen.stderr);
+  const unresolved = run([
+    'risk-record', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--risk-hash', hash('known unresolved risk'),
+    '--risk-status', 'unresolved',
+    '--evidence-ref', 'checks:risk-scan'
+  ]);
+  assert.equal(unresolved.status, 0, unresolved.stderr);
+  const unresolvedRisk = JSON.parse(unresolved.stdout).rootTask.outcome.residualRisk.latest;
+
+  const gated = run([
+    'gate', '--state-root', stateRoot, '--task-id', task.taskId,
+    '--gate-file', writeProceedGate(stateRoot)
+  ]);
+  assert.equal(gated.status, 0, gated.stderr);
+  const finished = run([
+    'finish', '--state-root', stateRoot, '--task-id', task.taskId,
+    '--status', 'completed', '--execute-checks', '--check-profile', 'fast',
+    '--knowledge-decision', 'none'
+  ]);
+  assert.equal(finished.status, 0, finished.stderr);
+  const delivered = run([
+    'deliver', '--state-root', stateRoot, '--task-id', task.taskId,
+    '--evidence-ref', 'commit:v1-acceptance'
+  ]);
+  assert.equal(delivered.status, 0, delivered.stderr);
+
+  const unresolvedAcceptance = run([
+    'accept', '--state-root', stateRoot, '--root-task-id', task.rootTaskId,
+    '--decision', 'passed', '--evidence-ref', 'codex:user-review',
+    '--criteria-hash', criteriaHash, '--criteria-decision', 'passed',
+    '--criteria-evidence-ref', 'checks:all-passed',
+    '--task-scope-version', '1',
+    '--residual-risk-event-id', unresolvedRisk.eventId,
+    '--no-unauthorized-side-effects', 'true',
+    '--no-business-ambiguity', 'true'
+  ]);
+  assert.equal(unresolvedAcceptance.status, 1);
+  assert.match(unresolvedAcceptance.stderr, /不满足 V1.0/);
+
+  const cleared = run([
+    'risk-record', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--risk-hash', hash('no known residual risk'),
+    '--risk-status', 'none',
+    '--evidence-ref', 'checks:risk-cleared'
+  ]);
+  assert.equal(cleared.status, 0, cleared.stderr);
+  const clearedRisk = JSON.parse(cleared.stdout).rootTask.outcome.residualRisk.latest;
+  const accepted = run([
+    'accept', '--state-root', stateRoot, '--root-task-id', task.rootTaskId,
+    '--decision', 'passed', '--evidence-ref', 'codex:user-accepted-v1',
+    '--criteria-hash', criteriaHash, '--criteria-decision', 'passed',
+    '--criteria-evidence-ref', 'checks:all-passed',
+    '--task-scope-version', '1',
+    '--residual-risk-event-id', clearedRisk.eventId,
+    '--no-unauthorized-side-effects', 'true',
+    '--no-business-ambiguity', 'true'
+  ]);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const acceptedRoot = JSON.parse(accepted.stdout).rootTask;
+  assert.equal(acceptedRoot.outcome.latestAcceptance.assessment.criteriaDecision, 'passed');
+  assert.equal(acceptedRoot.outcome.latestAcceptance.assessment.scopeVersion, 1);
+
+  const rework = run([
+    'post-delivery-change', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--classification', 'substantive-rework',
+    '--reason-code', 'implementation-defect',
+    '--evidence-ref', 'issue:acceptance-defect'
+  ]);
+  assert.equal(rework.status, 0, rework.stderr);
+  assert.equal(JSON.parse(rework.stdout).rootTask.outcome.substantiveReworkCount, 1);
+  const prematureNewScope = run([
+    'post-delivery-change', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--classification', 'new-scope',
+    '--reason-code', 'user-new-requirement',
+    '--evidence-ref', 'codex:new-requirement'
+  ]);
+  assert.equal(prematureNewScope.status, 1);
+  assert.match(prematureNewScope.stderr, /必须先记录实质性范围变化/);
+
+  createRoot(stateRoot, 'root-v1-new-scope');
+  const material = run([
+    'scope-change', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--scope-hash', hash('V1 newly expanded scope'),
+    '--change-kind', 'material',
+    '--successor-root-task-id', 'root-v1-new-scope',
+    '--evidence-ref', 'codex:new-root-confirmed'
+  ]);
+  assert.equal(material.status, 0, material.stderr);
+  const newScope = run([
+    'post-delivery-change', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--classification', 'new-scope',
+    '--reason-code', 'user-new-requirement',
+    '--evidence-ref', 'codex:new-requirement'
+  ]);
+  assert.equal(newScope.status, 0, newScope.stderr);
+  assert.equal(
+    JSON.parse(newScope.stdout).rootTask.outcome.postDeliveryChanges.at(-1).classification,
+    'new-scope'
+  );
+});
+
+test('RootTask exclusions are fixed, user-confirmed and immutable', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-exclusion-'));
+  createRoot(stateRoot);
+  const unrelatedMissing = run([
+    'exclude', '--state-root', stateRoot, '--root-task-id', 'root-test-goal',
+    '--reason-code', 'user-withdrawal', '--evidence-ref', 'codex:user-withdrawal',
+    '--confirmation-ref', 'codex:user-confirmed-withdrawal'
+  ]);
+  assert.equal(unrelatedMissing.status, 1);
+  assert.match(unrelatedMissing.stderr, /必须由用户确认/);
+  const excluded = run([
+    'exclude', '--state-root', stateRoot, '--root-task-id', 'root-test-goal',
+    '--reason-code', 'user-withdrawal', '--evidence-ref', 'codex:user-withdrawal',
+    '--confirmation-ref', 'codex:user-confirmed-withdrawal',
+    '--unrelated-to-system-outcome', 'true'
+  ]);
+  assert.equal(excluded.status, 0, excluded.stderr);
+  assert.equal(JSON.parse(excluded.stdout).rootTask.outcome.exclusion.confirmedBy, 'user');
+  const repeated = run([
+    'exclude', '--state-root', stateRoot, '--root-task-id', 'root-test-goal',
+    '--reason-code', 'user-withdrawal', '--evidence-ref', 'codex:user-withdrawal',
+    '--confirmation-ref', 'codex:user-confirmed-withdrawal',
+    '--unrelated-to-system-outcome', 'true'
+  ]);
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.equal(JSON.parse(repeated.stdout).idempotent, true);
+  const reset = run([
+    'exclude', '--state-root', stateRoot, '--root-task-id', 'root-test-goal',
+    '--reason-code', 'duplicate-misclick', '--evidence-ref', 'codex:replacement',
+    '--confirmation-ref', 'codex:user-confirmed-replacement',
+    '--unrelated-to-system-outcome', 'true'
+  ]);
+  assert.equal(reset.status, 1);
+  assert.match(reset.stderr, /不能重置/);
+  const invalidReason = run([
+    'exclude', '--state-root', stateRoot, '--root-task-id', 'root-test-goal',
+    '--reason-code', 'task-too-hard', '--evidence-ref', 'codex:invalid',
+    '--confirmation-ref', 'codex:user-confirmed-invalid',
+    '--unrelated-to-system-outcome', 'true'
+  ]);
+  assert.equal(invalidReason.status, 1);
+  assert.match(invalidReason.stderr, /固定集合/);
+});
+
 test('RootTask event hashes expose overwritten history', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-tamper-'));
   const created = createRoot(stateRoot);

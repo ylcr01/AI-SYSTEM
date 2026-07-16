@@ -15,7 +15,15 @@ const ROOT_SUMMARY_HASH_CONTEXT = 'root-task-summary-v1\0';
 const ROOT_TASK_ID_PATTERN = /^root-[a-z0-9][a-z0-9._-]{0,127}$/i;
 const CONTENT_HASH_PATTERN = /^[a-f0-9]{64}$/i;
 const SOURCE_REFERENCE_PATTERN = /^[a-z0-9][a-z0-9._:/#-]{0,255}$/i;
-const EVENT_TYPES = new Set(['root.created', 'task-run.linked']);
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
+const ACCEPTANCE_DECISIONS = new Set(['passed', 'rejected']);
+const EVENT_TYPES = new Set([
+  'root.created',
+  'task-run.linked',
+  'task-run.finished',
+  'delivery.recorded',
+  'acceptance.recorded'
+]);
 const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i,
   /authorization\s*[:=]\s*bearer\s+\S+/i,
@@ -153,16 +161,74 @@ function rootTaskFromEvents(events) {
     throw new Error('RootTask 创建事件版本或安全字段无效');
   }
   const taskRunIds = [];
+  const taskRunResults = [];
+  const deliveries = [];
+  const acceptances = [];
   for (const event of events.slice(1)) {
-    if (event.eventType !== 'task-run.linked') {
-      throw new Error('RootTask TaskRun 关联事件无效');
-    }
     const taskId = assertTaskId(event.data?.taskId);
-    if (taskRunIds.includes(taskId)) {
-      throw new Error('RootTask TaskRun 关联事件重复');
+    if (event.eventType === 'task-run.linked') {
+      if (taskRunIds.includes(taskId)) {
+        throw new Error('RootTask TaskRun 关联事件重复');
+      }
+      taskRunIds.push(taskId);
+      continue;
     }
-    taskRunIds.push(taskId);
+    if (!taskRunIds.includes(taskId)) {
+      throw new Error('RootTask 结果事件引用未关联的 TaskRun');
+    }
+    if (event.eventType === 'task-run.finished') {
+      if (taskRunResults.some((item) => item.taskId === taskId)
+        || !TERMINAL_STATUSES.has(event.data?.status)
+        || !Number.isFinite(Date.parse(event.data?.finishedAt))) {
+        throw new Error('RootTask TaskRun 终态事件无效');
+      }
+      taskRunResults.push({
+        eventId: event.eventId,
+        taskId,
+        status: event.data.status,
+        finishedAt: event.data.finishedAt,
+        recordedAt: event.occurredAt
+      });
+      continue;
+    }
+    if (event.eventType === 'delivery.recorded') {
+      if (taskRunResults.find((item) => item.taskId === taskId)?.status !== 'completed'
+        || deliveries.some((item) => item.taskId === taskId)) {
+        throw new Error('RootTask 正式交付事件无效');
+      }
+      deliveries.push({
+        eventId: event.eventId,
+        taskId,
+        evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+        deliveredAt: event.occurredAt
+      });
+      continue;
+    }
+    const deliveryEventId = event.data?.deliveryEventId;
+    const acceptedDelivery = deliveries.find((item) => item.eventId === deliveryEventId);
+    if (event.eventType !== 'acceptance.recorded'
+      || !ACCEPTANCE_DECISIONS.has(event.data?.decision)
+      || event.data?.source !== 'user'
+      || acceptedDelivery?.taskId !== taskId) {
+      throw new Error('RootTask 验收事件无效');
+    }
+    acceptances.push({
+      eventId: event.eventId,
+      taskId,
+      deliveryEventId,
+      decision: event.data.decision,
+      source: event.data.source,
+      evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+      recordedAt: event.occurredAt
+    });
   }
+  const statuses = Object.fromEntries([...TERMINAL_STATUSES].map((status) => [status, 0]));
+  taskRunResults.forEach((item) => { statuses[item.status] += 1; });
+  const latestDelivery = deliveries.at(-1) ?? null;
+  const latestAcceptance = acceptances.at(-1) ?? null;
+  const currentAcceptance = latestAcceptance?.deliveryEventId === latestDelivery?.eventId
+    ? latestAcceptance
+    : null;
   return {
     schemaVersion: 1,
     rootTaskId: created.rootTaskId,
@@ -173,6 +239,30 @@ function rootTaskFromEvents(events) {
     versions,
     metricSample: false,
     taskRunIds,
+    outcome: {
+      state: currentAcceptance?.decision === 'passed'
+        ? 'accepted'
+        : currentAcceptance?.decision === 'rejected'
+          ? 'changes-requested'
+          : deliveries.length > 0 ? 'delivered' : 'active',
+      taskRuns: {
+        linked: taskRunIds.length,
+        terminal: taskRunResults.length,
+        pending: taskRunIds.length - taskRunResults.length,
+        statuses,
+        results: taskRunResults
+      },
+      deliveries,
+      acceptances,
+      firstFormalDelivery: deliveries[0] ?? null,
+      latestDelivery,
+      latestAcceptance,
+      northStar: {
+        value: null,
+        confidence: 'unavailable',
+        reason: 'metric-contract-not-active'
+      }
+    },
     eventCount: events.length,
     lastEventHash: events.at(-1).eventHash
   };
@@ -265,5 +355,87 @@ export function linkTaskRun(options = {}) {
     throw new Error('RootTask 与 TaskRun 关联身份不一致');
   }
   appendEvent(stateRoot, rootTaskId, 'task-run.linked', { taskId });
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
+export function recordTaskRunOutcome(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  const taskId = assertTaskId(options.taskId);
+  const current = readRootTask({ stateRoot, rootTaskId });
+  const task = readTaskRun({ stateRoot, taskId }).task;
+  if (!current.rootTask.taskRunIds.includes(taskId)
+    || task.rootTaskId !== rootTaskId
+    || !TERMINAL_STATUSES.has(task.status)
+    || !task.finishedAt) {
+    throw new Error('RootTask 只能记录所属 TaskRun 的真实终态');
+  }
+  const existing = current.rootTask.outcome.taskRuns.results.find((item) => item.taskId === taskId);
+  if (existing) {
+    if (existing.status !== task.status || existing.finishedAt !== task.finishedAt) {
+      throw new Error('RootTask 已记录的 TaskRun 终态与当前事实冲突');
+    }
+    return { ...current, idempotent: true };
+  }
+  appendEvent(stateRoot, rootTaskId, 'task-run.finished', {
+    taskId,
+    status: task.status,
+    finishedAt: task.finishedAt
+  });
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
+export function recordDelivery(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const taskId = assertTaskId(options.taskId);
+  const task = readTaskRun({ stateRoot, taskId }).task;
+  const rootTaskId = assertRootTaskId(task.rootTaskId);
+  recordTaskRunOutcome({ stateRoot, rootTaskId, taskId });
+  const current = readRootTask({ stateRoot, rootTaskId });
+  const evidenceReference = normalizeSourceReference(options.evidenceReference);
+  const existing = current.rootTask.outcome.deliveries.find((item) => item.taskId === taskId);
+  if (existing) {
+    if (existing.evidenceReference !== evidenceReference) {
+      throw new Error('同一 TaskRun 的正式交付事件不能重置');
+    }
+    return { ...current, idempotent: true };
+  }
+  const checks = task.execution?.checkSummary;
+  if (task.status !== 'completed'
+    || !Number.isInteger(checks?.total)
+    || checks.total < 1
+    || checks.passed !== checks.total) {
+    throw new Error('正式交付需要已完成 TaskRun 和至少一项全部通过的检查');
+  }
+  appendEvent(stateRoot, rootTaskId, 'delivery.recorded', { taskId, evidenceReference });
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
+export function recordAcceptance(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  const decision = options.decision;
+  if (!ACCEPTANCE_DECISIONS.has(decision)) {
+    throw new Error('验收 decision 必须是 passed 或 rejected');
+  }
+  const current = readRootTask({ stateRoot, rootTaskId });
+  const delivery = current.rootTask.outcome.deliveries.at(-1);
+  if (!delivery) {
+    throw new Error('验收必须关联已经记录的正式交付');
+  }
+  const evidenceReference = normalizeSourceReference(options.evidenceReference);
+  const latest = current.rootTask.outcome.latestAcceptance;
+  if (latest?.deliveryEventId === delivery.eventId
+    && latest.decision === decision
+    && latest.evidenceReference === evidenceReference) {
+    return { ...current, idempotent: true };
+  }
+  appendEvent(stateRoot, rootTaskId, 'acceptance.recorded', {
+    taskId: delivery.taskId,
+    deliveryEventId: delivery.eventId,
+    decision,
+    source: 'user',
+    evidenceReference
+  });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }

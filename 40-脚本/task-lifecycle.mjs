@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from './lib/args.mjs';
-import { createRootTask, readRootTask } from './lib/root-task.mjs';
+import {
+  createRootTask,
+  readRootTask,
+  recordAcceptance,
+  recordDelivery
+} from './lib/root-task.mjs';
 import { confirmTask, finishTask, gateTask, showTask, startTask } from './lib/task-run.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -136,6 +141,8 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs start --cwd <path> --intent <summary> [--system-area <area>] [--authority-change read-only|amendment] [--proposal-id <evo-id>]
   node ./40-脚本/task-lifecycle.mjs root-create --intent <summary> --source-ref <ref> --content-hash <sha256>
   node ./40-脚本/task-lifecycle.mjs root-show --root-task-id <id>
+  node ./40-脚本/task-lifecycle.mjs deliver --task-id <id> --evidence-ref <ref>
+  node ./40-脚本/task-lifecycle.mjs accept --root-task-id <id> --decision passed|rejected --evidence-ref <ref>
   node ./40-脚本/task-lifecycle.mjs gate --task-id <id> --gate-file <json>
   node ./40-脚本/task-lifecycle.mjs confirm --task-id <id> --decision-context-hash <hash> --decision approve|reject
   node ./40-脚本/task-lifecycle.mjs finish --task-id <id> --status <status>
@@ -185,6 +192,19 @@ try {
     result = readRootTask({
       stateRoot: optionalString('state-root'),
       rootTaskId: required('root-task-id')
+    });
+  } else if (command === 'deliver') {
+    result = recordDelivery({
+      stateRoot: optionalString('state-root'),
+      taskId: required('task-id'),
+      evidenceReference: required('evidence-ref')
+    });
+  } else if (command === 'accept') {
+    result = recordAcceptance({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: required('root-task-id'),
+      decision: required('decision'),
+      evidenceReference: required('evidence-ref')
     });
   } else if (command === 'start') {
     result = startTask({

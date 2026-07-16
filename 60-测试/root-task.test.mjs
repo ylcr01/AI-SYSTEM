@@ -40,6 +40,22 @@ function createRoot(stateRoot, rootTaskId = 'root-test-goal') {
   return JSON.parse(result.stdout);
 }
 
+function writeProceedGate(stateRoot) {
+  const gateFile = path.join(stateRoot, 'gate.json');
+  fs.writeFileSync(gateFile, JSON.stringify({
+    context: {
+      goal: '验证可靠交付事件',
+      scope: ['60-测试'],
+      behaviorChanges: [],
+      targetFiles: ['60-测试/root-task.test.mjs']
+    },
+    signals: [],
+    assumptions: [],
+    questions: []
+  }));
+  return gateFile;
+}
+
 test('RootTask creates a bounded legacy record without activating V1.0', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-create-'));
   const created = createRoot(stateRoot);
@@ -209,6 +225,102 @@ test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', 
     'task-runs',
     'task-missing-root.json'
   )), false);
+});
+
+test('delivery and user acceptance events aggregate at RootTask without activating metrics', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-outcome-'));
+  const started = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-delivery-outcome',
+    '--intent', '交付经过验证的结果并等待用户验收',
+    '--task-type', 'system'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  const task = JSON.parse(started.stdout).task;
+
+  const prematureAcceptance = run([
+    'accept', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--decision', 'passed',
+    '--evidence-ref', 'codex:premature'
+  ]);
+  assert.equal(prematureAcceptance.status, 1);
+  assert.match(prematureAcceptance.stderr, /已经记录的正式交付/);
+
+  const gated = run([
+    'gate', '--state-root', stateRoot,
+    '--task-id', task.taskId,
+    '--gate-file', writeProceedGate(stateRoot)
+  ]);
+  assert.equal(gated.status, 0, gated.stderr);
+  const finished = run([
+    'finish', '--state-root', stateRoot,
+    '--task-id', task.taskId,
+    '--status', 'completed',
+    '--execute-checks', '--check-profile', 'fast',
+    '--knowledge-decision', 'none'
+  ]);
+  assert.equal(finished.status, 0, finished.stderr);
+  assert.equal(JSON.parse(finished.stdout).rootOutcomeRecorded, true);
+
+  const repaired = run([
+    'finish', '--state-root', stateRoot,
+    '--task-id', task.taskId,
+    '--status', 'completed'
+  ]);
+  assert.equal(repaired.status, 0, repaired.stderr);
+  assert.equal(JSON.parse(repaired.stdout).rootOutcomeRecorded, false);
+
+  const beforeDelivery = Date.now();
+  const delivered = run([
+    'deliver', '--state-root', stateRoot,
+    '--task-id', task.taskId,
+    '--evidence-ref', 'commit:test-delivery'
+  ]);
+  assert.equal(delivered.status, 0, delivered.stderr);
+  const deliveredRoot = JSON.parse(delivered.stdout).rootTask;
+  assert.equal(deliveredRoot.outcome.state, 'delivered');
+  assert.equal(deliveredRoot.outcome.taskRuns.statuses.completed, 1);
+  assert.equal(deliveredRoot.outcome.taskRuns.pending, 0);
+  assert.equal(deliveredRoot.outcome.firstFormalDelivery.taskId, task.taskId);
+  assert.ok(Date.parse(deliveredRoot.outcome.firstFormalDelivery.deliveredAt) >= beforeDelivery);
+  assert.equal(deliveredRoot.outcome.northStar.confidence, 'unavailable');
+
+  const duplicateDelivery = run([
+    'deliver', '--state-root', stateRoot,
+    '--task-id', task.taskId,
+    '--evidence-ref', 'commit:test-delivery'
+  ]);
+  assert.equal(duplicateDelivery.status, 0, duplicateDelivery.stderr);
+  assert.equal(JSON.parse(duplicateDelivery.stdout).idempotent, true);
+  const resetDelivery = run([
+    'deliver', '--state-root', stateRoot,
+    '--task-id', task.taskId,
+    '--evidence-ref', 'commit:replacement'
+  ]);
+  assert.equal(resetDelivery.status, 1);
+  assert.match(resetDelivery.stderr, /不能重置/);
+
+  const accepted = run([
+    'accept', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--decision', 'passed',
+    '--evidence-ref', 'codex:user-accepted'
+  ]);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const acceptedRoot = JSON.parse(accepted.stdout).rootTask;
+  assert.equal(acceptedRoot.outcome.state, 'accepted');
+  assert.equal(acceptedRoot.outcome.latestAcceptance.source, 'user');
+  assert.equal(acceptedRoot.eventCount, 5);
+
+  const duplicateAcceptance = run([
+    'accept', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--decision', 'passed',
+    '--evidence-ref', 'codex:user-accepted'
+  ]);
+  assert.equal(duplicateAcceptance.status, 0, duplicateAcceptance.stderr);
+  assert.equal(JSON.parse(duplicateAcceptance.stdout).idempotent, true);
 });
 
 test('RootTask event hashes expose overwritten history', () => {

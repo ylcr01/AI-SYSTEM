@@ -17,6 +17,7 @@ import {
   createRootTask,
   linkTaskRun,
   readRootTask,
+  recordTaskRunOutcome,
   removeNewRootTask
 } from './root-task.mjs';
 import {
@@ -776,7 +777,16 @@ export function finishTask(options = {}) {
     if (task.status !== status) {
       throw new Error('TaskRun 已以不同状态完成: ' + task.status);
     }
-    return { task, filePath, stateRoot, idempotent: true };
+    const rootOutcome = task.rootTaskId
+      ? recordTaskRunOutcome({ stateRoot, rootTaskId: task.rootTaskId, taskId: task.taskId })
+      : null;
+    return {
+      task,
+      filePath,
+      stateRoot,
+      rootOutcomeRecorded: rootOutcome ? !rootOutcome.idempotent : false,
+      idempotent: true
+    };
   }
   assertDecisionGateAllowsCompletion(task, status);
   assertAuthorityBaselineCompletion(task, status);
@@ -917,7 +927,17 @@ export function finishTask(options = {}) {
     task.evidence.push({ type: 'observability', taskId: options.turnId, confidence: 'actual' });
   }
   writeTask(filePath, task, 'task.finished');
-  return { task, filePath, stateRoot, outcomeAppended: appended.appended, idempotent: false };
+  const rootOutcome = task.rootTaskId
+    ? recordTaskRunOutcome({ stateRoot, rootTaskId: task.rootTaskId, taskId: task.taskId })
+    : null;
+  return {
+    task,
+    filePath,
+    stateRoot,
+    outcomeAppended: appended.appended,
+    rootOutcomeRecorded: rootOutcome ? !rootOutcome.idempotent : false,
+    idempotent: false
+  };
 }
 
 export function showTask(options = {}) {

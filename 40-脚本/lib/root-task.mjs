@@ -531,7 +531,6 @@ function rootTaskFromEvents(events) {
     sourceReference,
     contentHash,
     versions,
-    metricSample: false,
     metricContractBound: v1MetricBinding,
     executableBaselineAt: executableBaseline?.executableBaselineAt ?? null,
     executionBaseline: executableBaseline ? {
@@ -577,12 +576,7 @@ function rootTaskFromEvents(events) {
       substantiveReworkCount: postDeliveryChanges.filter((item) => (
         item.classification === 'substantive-rework'
       )).length,
-      exclusion,
-      northStar: {
-        value: null,
-        confidence: 'unavailable',
-        reason: 'metric-contract-not-active'
-      }
+      exclusion
     },
     eventCount: events.length,
     lastEventHash: events.at(-1).eventHash

@@ -21,21 +21,24 @@
 
     node ./40-脚本/build-context.mjs --cwd D:\path\to\project --intent "修复登录问题"
 
-会修改项目或模板的任务使用统一生命周期入口，它复用同一上下文解析实现：
+会修改项目或模板的新用户目标使用正式 V1 生命周期。日常由 AI 按根 `AGENTS.md` 自动执行，顺序固定为：
 
-    node ./40-脚本/task-lifecycle.mjs start --cwd D:\path\to\project --intent "修复登录问题"
+    request-receive → request-decide → baseline-freeze → start
+    → gate → 执行 → finish → 本地 commit → deliver → risk-record → accept
 
-    node ./40-脚本/task-lifecycle.mjs finish --task-id <task-id> --status completed --execute-checks --check-profile standard --knowledge-decision none
+正式 `start` 必须复用已接受、已冻结基线的 V1 RootTask；`legacy-start` 只用于启动兼容、历史导入、状态修复和测试。当前命令与边界见 `AGENTS.md`，面向人的流程说明见 `70-文档/20-流程/01-任务运行流程.md`。
 
-## 评测自我升级
+## 正式指标
 
-    node ./40-脚本/record-outcome.mjs --task-id task-001 --status completed --first-pass true --checks-passed 3 --checks-total 3 --knowledge-decision none
+    node ./40-脚本/task-lifecycle.mjs metrics-report
 
-    node ./40-脚本/evaluate-system.mjs
+时间预算内首次验收通过率、任务承接率、覆盖和防作弊异常只以该 V1 报告为正式口径。`outcomes.jsonl`、`record-outcome.mjs` 和 `evaluate-system.mjs` 仅为旧演化实验兼容链，不得与正式指标混用；边界见 `70-文档/20-流程/04-效果评测.md`。
+
+## 受控演化
 
     node ./40-脚本/manage-evolution.mjs list
 
-完整的自动化边界、提案、cohort 评测、人工维护、晋升、回滚和系统升级方法见 `70-文档/20-流程/13-自适应演化闭环.md`。V1 是人监督下的自适应闭环，不是无人值守的后台自治系统。
+当前演化实现仍使用旧 Outcome cohort，只作为低频兼容旁路保留，不代表正式 V1 交付指标。完整的自动化边界、提案、人工维护、晋升和回滚方法见 `70-文档/20-流程/13-自适应演化闭环.md`。
 
 ## 观测 Codex 任务
 
@@ -50,7 +53,7 @@
 - 修改、移动、新增或替换模板：阅读 `70-文档/20-流程/10-模板维护与项目接入操作手册.md`。
 - 引入真实项目、登记 Web/App/Server 模块并绑定模板：阅读同一操作手册的“引入一个真实项目”。
 - 判断哪些由系统自动完成、哪些必须手动维护或确认：阅读 `70-文档/20-流程/11-自动与手动维护责任清单.md`。
-- 设计或评估任务耗时、读取流程和 Token 成本：需求口径见 `70-文档/20-流程/05-任务全链路观测需求.md`，实际安装和报告读取见 `70-文档/20-流程/06-任务观测使用说明.md`。
+- 设计或评估任务耗时、读取流程和 Token 成本：阅读现行的 `70-文档/20-流程/06-任务观测使用说明.md`；05 是历史实施需求基线。
 - 查看旧经验库哪些内容已进入新系统、哪些不迁以及何时可以退役旧库：阅读 `70-文档/40-实施/20-旧知识重构与退役台账.md`。
 - 更换模型、Agent 平台或检索能力后复审体系是否还能减重：阅读 `70-文档/20-流程/12-模型与知识架构升级复审.md`。
 - 直接编辑 `templates.json`、`projects.json`、`local.paths.json` 完成添加、删除和替换：阅读操作手册第 3 节；命令只是安全快捷方式。
@@ -69,7 +72,7 @@
 | 50-检查规则 | 检查策略和执行清单 |
 | 60-测试 | 注册表、解析、路由和知识测试 |
 | 70-文档 | 架构、流程、决策和实施记录 |
-| 80-运行状态 | 可重建运行状态，Git 忽略 |
+| 80-运行状态 | 本机事件证据、派生视图和实验状态，按类型保留，Git 忽略 |
 | 90-报告 | 可重建报告，Git 忽略 |
 
 ## 外部仓库

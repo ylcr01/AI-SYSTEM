@@ -30,14 +30,21 @@
 
    只有 `proceed` 可以直接继续；`confirm` 必须集中向用户说明建议和影响，并使用当前 `decisionContextHash` 记录确认；`blocked` 不得继续写入。只影响内部实现、可逆且低风险的不确定性可记录假设后 `proceed`；不同答案会改变业务行为、数据、API、权限、兼容结果、风险或验收结果时必须 `confirm`。信号协议、gate 文件结构和增量升级逻辑见 `70-文档/20-流程/14-变更决策与确认门禁.md`。
 8. 在用户授权范围内执行；一个工作树同一时刻只有一个写入者。目标、修改范围、关键行为、信号、假设或待确认问题变化后必须重新运行门禁，原确认不得沿用。执行中发现范围外问题默认只报告；只有当前 diff 引入的错误、当前验收阻断或已确认的泄密、数据损坏等 P0 风险进入当前任务；通用扫描器、邻接重构或运行时行为修改必须另立任务或先集中确认。原始目标和验收已满足时立即收尾；普通任务的审查发现先汇总、最多处理一个批次，不得边审边无限追加。“继续执行”只表示在已授权范围内持续，不扩大目标或外部副作用授权。
-9. 自动运行与风险匹配的本地检查；普通测试、Lint、类型检查和构建不再要求用户逐条触发。迭代阶段只运行受影响的定向检查；独立复核应在最终集成检查之前完成；代码冻结后通过生命周期只运行一次最终 profile。相同代码快照不得先直接运行 full、再由 `finish` 重复运行 full。
+9. 自动运行与风险匹配的本地检查；普通测试、Lint、类型检查和构建不再要求用户逐条触发。迭代阶段只运行受影响的定向检查；独立复核应在最终集成检查之前完成；代码冻结后通过生命周期只运行一次最终 profile。相同代码快照不得先直接运行 full、再由 `finish` 重复运行 full。正式 V1 TaskRun 必须从干净或隔离的工作树启动；完成时实际工作树与暂存区变化必须全部落在 gate `targetFiles` 内。
 10. 使用同一 `taskId` 完成任务、执行或关联检查、记录结果，并按“验证记录 → 候选经验 → 当前基线”处理知识：
 
        node ./40-脚本/task-lifecycle.mjs finish --task-id <task-id> --status completed --execute-checks --check-profile <profile> --knowledge-decision <decision>
 
-   无法可靠获得的指标必须保留为 `unavailable`，不能写成零或 false。candidate variant 必须关联演化提案 ID。
-11. 在工作树可安全隔离且验证通过时，可以只提交本次修改的本地 commit；不自动推送。
-12. 交付修改、验证、残留风险和知识处理结果。
+   `completed` 不接受外部 `checks-file`，必须由生命周期内部执行检查并保存与当前 gate、Git 工作树和暂存区绑定的验证快照。无法可靠获得的指标必须保留为 `unavailable`，不能写成零或 false。candidate variant 必须关联演化提案 ID。
+11. 在工作树可安全隔离且验证通过时，可以只提交本次修改的本地 commit；正式 V1 交付的 commit tree 必须与验证快照完全一致。不自动推送。
+12. 正式 V1 TaskRun 在提交后按顺序记录交付和残留风险。当前实现没有自动验收，只有用户明确验收后才记录验收；未来预授权自动验收必须先完成独立实现和验证，不能用普通任务自行推定：
+
+       node ./40-脚本/task-lifecycle.mjs deliver --task-id <task-id> --evidence-ref commit:<完整 SHA>
+       node ./40-脚本/task-lifecycle.mjs risk-record --root-task-id <rootTaskId> --risk-hash <风险摘要 SHA-256> --risk-status <status> --evidence-ref <证据引用>
+       node ./40-脚本/task-lifecycle.mjs accept --root-task-id <rootTaskId> <验收参数>
+
+   新残留风险事件必须绑定最新正式交付；产生新交付后旧风险不能沿用。正式北极星和承接率只由 `metrics-report` 从请求、RootTask、TaskRun 和验收事件计算，RootTask 当前视图不自行给出指标结论。
+13. 交付修改、验证、残留风险和知识处理结果。
 
 ## 能力路由
 

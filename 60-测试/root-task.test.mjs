@@ -68,7 +68,7 @@ test('RootTask creates a bounded legacy record without activating V1.0', () => {
   assert.equal(created.rootTask.sourceReference, 'codex:test-thread');
   assert.equal(created.rootTask.versions.constitutionVersion, 'V1.0');
   assert.equal(created.rootTask.versions.metricContractVersion, 'legacy/unavailable');
-  assert.equal(created.rootTask.metricSample, false);
+  assert.equal(Object.hasOwn(created.rootTask, 'metricSample'), false);
   assert.equal(created.rootTask.eventCount, 1);
   assert.equal(isKnownAuthorityBaselineVersion(created.rootTask.versions.constitutionVersion), true);
   assert.equal(isKnownAuthorityBaselineVersion('V9.9'), false);
@@ -307,7 +307,7 @@ test('delivery and user acceptance events aggregate at RootTask without activati
   assert.equal(deliveredRoot.outcome.taskRuns.pending, 0);
   assert.equal(deliveredRoot.outcome.firstFormalDelivery.taskId, task.taskId);
   assert.ok(Date.parse(deliveredRoot.outcome.firstFormalDelivery.deliveredAt) >= beforeDelivery);
-  assert.equal(deliveredRoot.outcome.northStar.confidence, 'unavailable');
+  assert.equal(Object.hasOwn(deliveredRoot.outcome, 'northStar'), false);
 
   const duplicateDelivery = run([
     'deliver', '--state-root', stateRoot,
@@ -382,8 +382,8 @@ test('executable baseline freezes first budget and versions later scope changes'
   assert.equal(frozenRoot.executionBaseline.scope.versions[0].scopeHash, scopeHash);
   assert.equal(frozenRoot.executionBaseline.budget.firstFrozenMs, 600000);
   assert.equal(frozenRoot.executionBaseline.budget.currentSupplementalMs, 600000);
-  assert.equal(frozenRoot.metricSample, false);
-  assert.equal(frozenRoot.outcome.northStar.confidence, 'unavailable');
+  assert.equal(Object.hasOwn(frozenRoot, 'metricSample'), false);
+  assert.equal(Object.hasOwn(frozenRoot.outcome, 'northStar'), false);
 
   const repeated = run(baselineArgs);
   assert.equal(repeated.status, 0, repeated.stderr);

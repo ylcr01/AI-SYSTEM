@@ -263,7 +263,7 @@ test('metric V1 activation binds new roots without rewriting history', () => {
   assert.equal(boundRoot.versions.statisticalDefinitionVersion, 'V1.0');
   assert.equal(boundRoot.versions.serviceScopeVersion, 'scope-v1');
   assert.equal(boundRoot.metricContractBound, true);
-  assert.equal(boundRoot.metricSample, false);
+  assert.equal(Object.hasOwn(boundRoot, 'metricSample'), false);
 
   const pendingStart = run([
     'start', '--state-root', stateRoot, '--scope-registry', registry,

@@ -7,6 +7,7 @@ import {
 } from './authority-baseline.mjs';
 import { assertTaskId } from './knowledge-gate.mjs';
 import { SYSTEM_ROOT } from './registry.mjs';
+import { readServiceScopes } from './service-scope.mjs';
 import { readTaskRun } from './task-run-store.mjs';
 
 export const LEGACY_CONTRACT_VERSION = 'legacy/unavailable';
@@ -15,6 +16,7 @@ const ROOT_SUMMARY_HASH_CONTEXT = 'root-task-summary-v1\0';
 const ROOT_TASK_ID_PATTERN = /^root-[a-z0-9][a-z0-9._-]{0,127}$/i;
 const CONTENT_HASH_PATTERN = /^[a-f0-9]{64}$/i;
 const SOURCE_REFERENCE_PATTERN = /^[a-z0-9][a-z0-9._:/#-]{0,255}$/i;
+const SERVICE_SCOPE_VERSION_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
 const ACCEPTANCE_DECISIONS = new Set(['passed', 'rejected']);
 const EVENT_TYPES = new Set([
@@ -157,7 +159,8 @@ function rootTaskFromEvents(events) {
     || !isKnownAuthorityBaselineVersion(versions?.constitutionVersion)
     || versions?.metricContractVersion !== LEGACY_CONTRACT_VERSION
     || versions?.statisticalDefinitionVersion !== LEGACY_CONTRACT_VERSION
-    || versions?.serviceScopeVersion !== LEGACY_CONTRACT_VERSION) {
+    || (versions?.serviceScopeVersion !== LEGACY_CONTRACT_VERSION
+      && !SERVICE_SCOPE_VERSION_PATTERN.test(versions?.serviceScopeVersion ?? ''))) {
     throw new Error('RootTask 创建事件版本或安全字段无效');
   }
   const taskRunIds = [];
@@ -295,9 +298,16 @@ export function createRootTask(options = {}) {
   const statisticalDefinitionVersion = options.statisticalDefinitionVersion
     ?? LEGACY_CONTRACT_VERSION;
   if (metricContractVersion !== LEGACY_CONTRACT_VERSION
-    || serviceScopeVersion !== LEGACY_CONTRACT_VERSION
     || statisticalDefinitionVersion !== LEGACY_CONTRACT_VERSION) {
-    throw new Error('RootTask V1.0 正式样本尚未激活，只允许 legacy/unavailable 版本绑定');
+    throw new Error('RootTask V1.0 正式样本尚未激活，只允许 legacy/unavailable 指标口径');
+  }
+  if (serviceScopeVersion !== LEGACY_CONTRACT_VERSION) {
+    const activeScope = readServiceScopes({
+      registryFile: options.serviceScopeRegistry
+    }).serviceScope.activeVersion;
+    if (activeScope !== serviceScopeVersion) {
+      throw new Error('RootTask 只能绑定当前已激活的 serviceScopeVersion');
+    }
   }
   const summary = normalizeSummary(options.summary);
   appendEvent(stateRoot, rootTaskId, 'root.created', {

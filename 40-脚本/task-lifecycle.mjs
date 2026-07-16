@@ -8,6 +8,12 @@ import {
   recordDelivery
 } from './lib/root-task.mjs';
 import {
+  decideRequest,
+  listRequests,
+  readRequest,
+  receiveRequest
+} from './lib/request-intake.mjs';
+import {
   activateServiceScope,
   publishServiceScope,
   readServiceScopes
@@ -151,6 +157,10 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs scope-publish --scope-file <json> [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs scope-activate --scope-version <version> --task-id <id> --decision-context-hash <hash> [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs scope-show [--scope-registry <path>]
+  node ./40-脚本/task-lifecycle.mjs request-receive --intent <summary> --source-ref <ref> --content-hash <sha256>
+  node ./40-脚本/task-lifecycle.mjs request-decide --request-id <id> --decision accepted|rejected --scope-decision in-scope|out-of-scope|requires-review --evidence-ref <ref>
+  node ./40-脚本/task-lifecycle.mjs request-show --request-id <id>
+  node ./40-脚本/task-lifecycle.mjs request-list
   node ./40-脚本/task-lifecycle.mjs gate --task-id <id> --gate-file <json>
   node ./40-脚本/task-lifecycle.mjs confirm --task-id <id> --decision-context-hash <hash> --decision approve|reject
   node ./40-脚本/task-lifecycle.mjs finish --task-id <id> --status <status>
@@ -200,6 +210,33 @@ try {
     });
   } else if (command === 'scope-show') {
     result = readServiceScopes({ registryFile: optionalString('scope-registry') });
+  } else if (command === 'request-receive') {
+    result = receiveRequest({
+      stateRoot: optionalString('state-root'),
+      serviceScopeRegistry: optionalString('scope-registry'),
+      requestId: optionalString('request-id'),
+      rootTaskId: optionalString('root-task-id'),
+      summary: required('intent'),
+      sourceReference: required('source-ref'),
+      contentHash: required('content-hash')
+    });
+  } else if (command === 'request-decide') {
+    result = decideRequest({
+      stateRoot: optionalString('state-root'),
+      serviceScopeRegistry: optionalString('scope-registry'),
+      requestId: required('request-id'),
+      decision: required('decision'),
+      scopeDecision: required('scope-decision'),
+      scopeRuleId: optionalString('scope-rule-id'),
+      evidenceReference: required('evidence-ref')
+    });
+  } else if (command === 'request-show') {
+    result = readRequest({
+      stateRoot: optionalString('state-root'),
+      requestId: required('request-id')
+    });
+  } else if (command === 'request-list') {
+    result = listRequests({ stateRoot: optionalString('state-root') });
   } else if (command === 'root-create') {
     result = createRootTask({
       stateRoot: optionalString('state-root'),
@@ -209,7 +246,8 @@ try {
       contentHash: required('content-hash'),
       metricContractVersion: optionalString('metric-contract-version'),
       statisticalDefinitionVersion: optionalString('statistical-definition-version'),
-      serviceScopeVersion: optionalString('service-scope-version')
+      serviceScopeVersion: optionalString('service-scope-version'),
+      serviceScopeRegistry: optionalString('scope-registry')
     });
   } else if (command === 'root-show') {
     result = readRootTask({

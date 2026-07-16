@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AUTHORITY_BASELINE } from './authority-baseline.mjs';
+import {
+  AUTHORITY_BASELINE,
+  isKnownAuthorityBaselineVersion
+} from './authority-baseline.mjs';
 import { assertTaskId } from './knowledge-gate.mjs';
 import { SYSTEM_ROOT } from './registry.mjs';
 
@@ -137,7 +140,7 @@ function rootTaskFromEvents(events) {
   const sourceReference = normalizeSourceReference(created.data?.sourceReference);
   const contentHash = normalizeContentHash(created.data?.contentHash);
   if (summary !== created.data.summary
-    || versions?.constitutionVersion !== AUTHORITY_BASELINE.version
+    || !isKnownAuthorityBaselineVersion(versions?.constitutionVersion)
     || versions?.metricContractVersion !== LEGACY_CONTRACT_VERSION
     || versions?.statisticalDefinitionVersion !== LEGACY_CONTRACT_VERSION
     || versions?.serviceScopeVersion !== LEGACY_CONTRACT_VERSION) {

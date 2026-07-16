@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +10,11 @@ import {
   evaluateDecisionGate,
   resolveDecisionGate
 } from '../40-脚本/lib/decision-gate.mjs';
+import {
+  authorityBaselineSnapshot,
+  authorityRegistryPath,
+  isAuthorityProtectionPath
+} from '../40-脚本/lib/authority-baseline.mjs';
 import { SYSTEM_ROOT } from '../40-脚本/lib/registry.mjs';
 import { authorityBaselineChanged } from '../40-脚本/lib/task-run.mjs';
 
@@ -308,6 +314,10 @@ test('task completion detects a staged authority change after the worktree conte
     '-c', 'user.email=ai-rd-test@example.invalid',
     'commit', '-m', 'baseline'
   ]);
+  const baselineSha256 = crypto.createHash('sha256').update('baseline\n').digest('hex');
+  const baselineIndexEntry = runGit(repository, [
+    'ls-files', '--stage', '--', AUTHORITY_BASELINE_PATH
+  ]).trim();
   fs.writeFileSync(filePath, 'unauthorized amendment\n');
   runGit(repository, ['add', AUTHORITY_BASELINE_PATH]);
   fs.writeFileSync(filePath, 'baseline\n');
@@ -320,11 +330,47 @@ test('task completion detects a staged authority change after the worktree conte
   assert.equal(status.length, 1);
   assert.match(status[0], /^MM /);
   assert.equal(authorityBaselineChanged({
-    baselineSha256: 'same',
-    currentSha256: 'same',
+    baselineSha256,
+    protectionAnchor: {
+      schemaVersion: 1,
+      baseline: { path: filePath, sha256: baselineSha256, indexEntry: baselineIndexEntry },
+      registry: { path: filePath, sha256: baselineSha256, indexEntry: baselineIndexEntry }
+    },
     status,
-    gitRoot: SYSTEM_ROOT
+    gitRoot: repository
   }), true);
+});
+
+test('task-start protection anchor cannot be redirected by the current registry path', () => {
+  const repository = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-authority-anchor-'));
+  const baselinePath = path.join(repository, 'authority.md');
+  const registryPath = path.join(repository, 'authority-registry.mjs');
+  fs.writeFileSync(baselinePath, 'baseline\n');
+  fs.writeFileSync(registryPath, 'registry\n');
+  const protectionAnchor = {
+    schemaVersion: 1,
+    baseline: {
+      path: baselinePath,
+      sha256: crypto.createHash('sha256').update('baseline\n').digest('hex')
+    },
+    registry: {
+      path: registryPath,
+      sha256: crypto.createHash('sha256').update('registry\n').digest('hex')
+    }
+  };
+  fs.writeFileSync(baselinePath, 'redirected authority\n');
+
+  assert.equal(authorityBaselineChanged({
+    baselineSha256: protectionAnchor.baseline.sha256,
+    protectionAnchor,
+    status: [],
+    gitRoot: repository
+  }), true);
+  assert.equal(isAuthorityProtectionPath(registryPath, repository, protectionAnchor), true);
+
+  const liveSnapshot = authorityBaselineSnapshot();
+  assert.equal(liveSnapshot.protectionAnchor.schemaVersion, 1);
+  assert.equal(liveSnapshot.protectionAnchor.registry.path, authorityRegistryPath());
 });
 
 test('task lifecycle requires a gate and invalidates approval after context changes', () => {

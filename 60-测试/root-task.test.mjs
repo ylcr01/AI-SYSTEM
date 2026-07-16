@@ -5,6 +5,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {
+  AUTHORITY_BASELINE_REGISTRY,
+  isKnownAuthorityBaselineVersion
+} from '../40-脚本/lib/authority-baseline.mjs';
 import { SYSTEM_ROOT } from '../40-脚本/lib/registry.mjs';
 
 function run(args) {
@@ -46,6 +50,9 @@ test('RootTask creates a bounded legacy record without activating V1.0', () => {
   assert.equal(created.rootTask.versions.metricContractVersion, 'legacy/unavailable');
   assert.equal(created.rootTask.metricSample, false);
   assert.equal(created.rootTask.eventCount, 1);
+  assert.equal(isKnownAuthorityBaselineVersion(created.rootTask.versions.constitutionVersion), true);
+  assert.equal(isKnownAuthorityBaselineVersion('V9.9'), false);
+  assert.ok(Object.hasOwn(AUTHORITY_BASELINE_REGISTRY, 'V1.0'));
 
   const duplicate = run([
     'root-create',
@@ -102,6 +109,7 @@ test('TaskRun links to one RootTask while unbound starts remain compatible', () 
     assert.equal(task.rootTaskId, 'root-test-goal');
     assert.equal(task.contractBinding.metricContractVersion, 'legacy/unavailable');
     assert.equal(task.contractBinding.confidence, 'actual');
+    assert.equal(task.baseline.authority.protectionAnchor.schemaVersion, 1);
     assert.deepEqual(task.evidence[0], {
       type: 'root-task',
       rootTaskId: 'root-test-goal',

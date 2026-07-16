@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildContext } from './context-builder.mjs';
-import { authorityBaselineSnapshot, isAuthorityBaselinePath } from './authority-baseline.mjs';
+import { authorityBaselineSnapshot, isAuthorityProtectionPath } from './authority-baseline.mjs';
 import {
   assertDecisionGateAllowsCompletion,
   emptyDecisionGate,
@@ -26,6 +26,43 @@ export function measurement(value = null, confidence = 'unavailable') {
 
 function hashFile(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function gitIndexEntry(gitRoot, filePath) {
+  const relativePath = path.relative(gitRoot, filePath).replaceAll('\\', '/');
+  if (!relativePath || relativePath === '..' || relativePath.startsWith('../')) {
+    return null;
+  }
+  const result = spawnSync('git', ['-C', gitRoot, 'ls-files', '--stage', '--', relativePath], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 3000
+  });
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  return result.stdout.trim() || null;
+}
+
+function captureAuthoritySnapshot(gitRoot) {
+  const authority = authorityBaselineSnapshot(gitRoot);
+  if (!authority?.protectionAnchor) {
+    return authority;
+  }
+  return {
+    ...authority,
+    protectionAnchor: {
+      ...authority.protectionAnchor,
+      baseline: {
+        ...authority.protectionAnchor.baseline,
+        indexEntry: gitIndexEntry(gitRoot, authority.protectionAnchor.baseline.path)
+      },
+      registry: {
+        ...authority.protectionAnchor.registry,
+        indexEntry: gitIndexEntry(gitRoot, authority.protectionAnchor.registry.path)
+      }
+    }
+  };
 }
 
 function listFiles(root) {
@@ -105,10 +142,25 @@ function changedPaths(status) {
 }
 
 export function authorityBaselineChanged(options = {}) {
-  const contentChanged = Boolean(options.baselineSha256)
-    && options.currentSha256 !== options.baselineSha256;
-  const gitChanged = changedPaths(options.status ?? [])
-    .some((filePath) => isAuthorityBaselinePath(filePath, options.gitRoot));
+  const anchor = options.protectionAnchor ?? null;
+  const contentChanged = anchor
+    ? anchor.schemaVersion !== 1
+      || !anchor.baseline
+      || !anchor.registry
+      || options.baselineSha256 !== anchor.baseline.sha256
+      || [anchor.baseline, anchor.registry].some((snapshot) => (
+        typeof snapshot.path !== 'string'
+        || typeof snapshot.sha256 !== 'string'
+        || !fs.existsSync(snapshot.path)
+        || hashFile(snapshot.path) !== snapshot.sha256
+        || (Object.hasOwn(snapshot, 'indexEntry')
+          && gitIndexEntry(options.gitRoot, snapshot.path) !== snapshot.indexEntry)
+      ))
+    : Boolean(options.baselineSha256)
+      && options.currentSha256 !== options.baselineSha256;
+  const pathAnchor = anchor ?? options.pathAnchor ?? null;
+  const gitChanged = anchor ? false : changedPaths(options.status ?? [])
+    .some((filePath) => isAuthorityProtectionPath(filePath, options.gitRoot, pathAnchor));
   return contentChanged || gitChanged;
 }
 
@@ -137,7 +189,7 @@ function captureGit(gitRoot) {
 function authorityGateInput(task, input) {
   const targetFiles = input?.context?.targetFiles ?? [];
   const gitRoot = task.context?.context?.gitRoot ?? SYSTEM_ROOT;
-  if (!targetFiles.some((filePath) => isAuthorityBaselinePath(filePath, gitRoot))) {
+  if (!targetFiles.some((filePath) => isAuthorityProtectionPath(filePath, gitRoot))) {
     return input;
   }
   const authority = task.context?.authorityBaseline;
@@ -195,12 +247,21 @@ function assertAuthorityBaselineCompletion(task, status) {
   }
   const gitRoot = task.context?.context?.gitRoot;
   const git = captureGit(gitRoot);
-  const baselineSha256 = task.baseline?.authority?.sha256
+  const baselineAuthority = task.baseline?.authority ?? task.context?.authorityBaseline ?? null;
+  const baselineSha256 = baselineAuthority?.sha256
     ?? task.context?.authorityBaseline?.sha256
     ?? null;
+  const protectionAnchor = baselineAuthority?.protectionAnchor ?? null;
+  const pathAnchor = protectionAnchor ?? (baselineAuthority?.path ? {
+    baseline: { path: baselineAuthority.path }
+  } : null);
   const changed = authorityBaselineChanged({
     baselineSha256,
-    currentSha256: baselineSha256 ? authorityBaselineSnapshot().sha256 : null,
+    currentSha256: baselineSha256 && baselineAuthority?.path && fs.existsSync(baselineAuthority.path)
+      ? hashFile(baselineAuthority.path)
+      : null,
+    protectionAnchor,
+    pathAnchor,
     status: git.status,
     gitRoot
   });
@@ -217,8 +278,10 @@ function assertAuthorityBaselineCompletion(task, status) {
     || gate.resolution?.status !== 'approved') {
     throw new Error('普通任务不能修改 V1.0 权威基线');
   }
-  if (!gate.context?.targetFiles?.some((filePath) => isAuthorityBaselinePath(filePath, gitRoot))) {
-    throw new Error('修宪确认范围未包含 V1.0 权威基线');
+  if (!gate.context?.targetFiles?.some((filePath) => (
+    isAuthorityProtectionPath(filePath, gitRoot, pathAnchor)
+  ))) {
+    throw new Error('修宪确认范围未包含 V1.0 权威保护锚点');
   }
   const environment = gate.context?.environment;
   if (path.resolve(environment?.gitRoot ?? '') !== path.resolve(gitRoot)
@@ -579,7 +642,7 @@ export function startTask(options = {}) {
     context,
     baseline: {
       git,
-      authority: authorityBaselineSnapshot(context.context.gitRoot),
+      authority: captureAuthoritySnapshot(context.context.gitRoot),
       files: captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT])
     },
     execution: {

@@ -7,6 +7,11 @@ import {
   recordAcceptance,
   recordDelivery
 } from './lib/root-task.mjs';
+import {
+  activateServiceScope,
+  publishServiceScope,
+  readServiceScopes
+} from './lib/service-scope.mjs';
 import { confirmTask, finishTask, gateTask, showTask, startTask } from './lib/task-run.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -143,6 +148,9 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs root-show --root-task-id <id>
   node ./40-脚本/task-lifecycle.mjs deliver --task-id <id> --evidence-ref <ref>
   node ./40-脚本/task-lifecycle.mjs accept --root-task-id <id> --decision passed|rejected --evidence-ref <ref>
+  node ./40-脚本/task-lifecycle.mjs scope-publish --scope-file <json> [--scope-registry <path>]
+  node ./40-脚本/task-lifecycle.mjs scope-activate --scope-version <version> --task-id <id> --decision-context-hash <hash> [--scope-registry <path>]
+  node ./40-脚本/task-lifecycle.mjs scope-show [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs gate --task-id <id> --gate-file <json>
   node ./40-脚本/task-lifecycle.mjs confirm --task-id <id> --decision-context-hash <hash> --decision approve|reject
   node ./40-脚本/task-lifecycle.mjs finish --task-id <id> --status <status>
@@ -177,7 +185,22 @@ finish 可选参数:
 
 try {
   let result;
-  if (command === 'root-create') {
+  if (command === 'scope-publish') {
+    result = publishServiceScope({
+      registryFile: optionalString('scope-registry'),
+      contract: requiredJsonObjectFile('scope-file')
+    });
+  } else if (command === 'scope-activate') {
+    result = activateServiceScope({
+      registryFile: optionalString('scope-registry'),
+      version: required('scope-version'),
+      stateRoot: optionalString('state-root'),
+      taskId: required('task-id'),
+      decisionContextHash: required('decision-context-hash')
+    });
+  } else if (command === 'scope-show') {
+    result = readServiceScopes({ registryFile: optionalString('scope-registry') });
+  } else if (command === 'root-create') {
     result = createRootTask({
       stateRoot: optionalString('state-root'),
       rootTaskId: optionalString('root-task-id'),

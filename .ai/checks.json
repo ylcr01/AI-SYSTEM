@@ -66,6 +66,25 @@
       ]
     },
     {
+      "name": "service-scope-tests",
+      "command": "node",
+      "args": [
+        "--test",
+        "60-测试/service-scope.test.mjs"
+      ],
+      "profiles": [
+        "standard"
+      ],
+      "sideEffect": "none",
+      "required": false,
+      "impacts": [
+        "10-注册表/service-scopes.json",
+        "40-脚本/lib/service-scope.mjs",
+        "40-脚本/task-lifecycle.mjs",
+        "60-测试/service-scope.test.mjs"
+      ]
+    },
+    {
       "name": "system-full-tests",
       "command": "node",
       "args": [

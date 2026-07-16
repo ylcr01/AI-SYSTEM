@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -95,6 +96,22 @@ function activationArgs(registry, version, approval) {
   ];
 }
 
+function metricActivationArgs(registry, approval) {
+  return [
+    'metrics-activate', '--scope-registry', registry,
+    '--state-root', approval.stateRoot, '--task-id', approval.taskId,
+    '--decision-context-hash', approval.decisionContextHash
+  ];
+}
+
+function receiveArgs(stateRoot, registry, requestId, intent) {
+  return [
+    'request-receive', '--state-root', stateRoot, '--scope-registry', registry,
+    '--request-id', requestId, '--intent', intent, '--source-ref', 'codex:metric-binding-test',
+    '--content-hash', crypto.createHash('sha256').update(intent).digest('hex')
+  ];
+}
+
 test('service scope versions publish, activate and retain rollback history', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-service-scope-'));
   const registry = path.join(directory, 'service-scopes.json');
@@ -168,4 +185,85 @@ test('service scope registry rejects conflicting, unknown, secret and tampered d
   const tampered = run(['scope-show', '--scope-registry', registry]);
   assert.equal(tampered.status, 1);
   assert.match(tampered.stderr, /事件链校验失败/);
+});
+
+test('metric V1 activation binds new roots without rewriting history', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-metric-activation-'));
+  const registry = path.join(directory, 'service-scopes.json');
+  const stateRoot = path.join(directory, 'request-state');
+  const approval = approveActivation(directory, registry);
+
+  const noScope = run(metricActivationArgs(registry, approval));
+  assert.equal(noScope.status, 1);
+  assert.match(noScope.stderr, /必须先激活 serviceScopeVersion/);
+
+  const v1File = writeContract(directory, contract('scope-v1'));
+  assert.equal(run(['scope-publish', '--scope-registry', registry, '--scope-file', v1File]).status, 0);
+  assert.equal(run(activationArgs(registry, 'scope-v1', approval)).status, 0);
+
+  const legacyRequest = run(receiveArgs(stateRoot, registry, 'request-before-metric', '激活前请求'));
+  assert.equal(legacyRequest.status, 0, legacyRequest.stderr);
+  const legacyRootId = JSON.parse(legacyRequest.stdout).request.rootTaskId;
+  const legacyRoot = run([
+    'root-show', '--state-root', stateRoot, '--root-task-id', legacyRootId
+  ]);
+  assert.equal(legacyRoot.status, 0, legacyRoot.stderr);
+  assert.equal(JSON.parse(legacyRoot.stdout).rootTask.versions.metricContractVersion,
+    'legacy/unavailable');
+
+  const wrongApproval = run(metricActivationArgs(registry, {
+    ...approval,
+    decisionContextHash: '0'.repeat(64)
+  }));
+  assert.equal(wrongApproval.status, 1);
+  assert.match(wrongApproval.stderr, /缺少匹配目标文件/);
+
+  const activated = run(metricActivationArgs(registry, approval));
+  assert.equal(activated.status, 0, activated.stderr);
+  const activatedState = JSON.parse(activated.stdout);
+  assert.equal(activatedState.metricContract.activeVersion, 'V1.0');
+  assert.equal(activatedState.metricContract.statisticalDefinitionVersion, 'V1.0');
+  assert.equal(activatedState.metricContract.activation.serviceScopeVersion, 'scope-v1');
+  assert.match(activatedState.metricContract.activation.authorityBaselineHash, /^[a-f0-9]{64}$/);
+  const repeated = run(metricActivationArgs(registry, approval));
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.equal(JSON.parse(repeated.stdout).idempotent, true);
+
+  const v1Request = run(receiveArgs(stateRoot, registry, 'request-after-metric', '激活后请求'));
+  assert.equal(v1Request.status, 0, v1Request.stderr);
+  const v1RootId = JSON.parse(v1Request.stdout).request.rootTaskId;
+  const v1Root = run(['root-show', '--state-root', stateRoot, '--root-task-id', v1RootId]);
+  assert.equal(v1Root.status, 0, v1Root.stderr);
+  const boundRoot = JSON.parse(v1Root.stdout).rootTask;
+  assert.equal(boundRoot.versions.metricContractVersion, 'V1.0');
+  assert.equal(boundRoot.versions.statisticalDefinitionVersion, 'V1.0');
+  assert.equal(boundRoot.versions.serviceScopeVersion, 'scope-v1');
+  assert.equal(boundRoot.metricContractBound, true);
+  assert.equal(boundRoot.metricSample, false);
+
+  const started = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-metric-bound', '--root-task-id', v1RootId,
+    '--intent', '验证 TaskRun 继承指标版本'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  assert.equal(JSON.parse(started.stdout).task.contractBinding.metricContractVersion, 'V1.0');
+
+  const v2File = writeContract(directory, contract('scope-v2', '切换后的服务范围'));
+  assert.equal(run(['scope-publish', '--scope-registry', registry, '--scope-file', v2File]).status, 0);
+  assert.equal(run(activationArgs(registry, 'scope-v2', approval)).status, 0);
+  const stillActive = run(['scope-show', '--scope-registry', registry]);
+  assert.equal(stillActive.status, 0, stillActive.stderr);
+  assert.equal(JSON.parse(stillActive.stdout).metricContract.activeVersion, 'V1.0');
+
+  const postSwitch = run(receiveArgs(stateRoot, registry, 'request-after-scope-switch', '范围切换后请求'));
+  assert.equal(postSwitch.status, 0, postSwitch.stderr);
+  const postSwitchRoot = run([
+    'root-show', '--state-root', stateRoot, '--root-task-id',
+    JSON.parse(postSwitch.stdout).request.rootTaskId
+  ]);
+  assert.equal(postSwitchRoot.status, 0, postSwitchRoot.stderr);
+  const switchedRoot = JSON.parse(postSwitchRoot.stdout).rootTask;
+  assert.equal(switchedRoot.versions.metricContractVersion, 'V1.0');
+  assert.equal(switchedRoot.versions.serviceScopeVersion, 'scope-v2');
 });

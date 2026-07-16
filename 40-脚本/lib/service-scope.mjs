@@ -1,15 +1,18 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { authorityBaselineSnapshot } from './authority-baseline.mjs';
 import { SYSTEM_ROOT } from './registry.mjs';
 import { readTaskRun } from './task-run-store.mjs';
 
-const EVENT_TYPES = new Set(['scope.published', 'scope.activated']);
+const EVENT_TYPES = new Set(['scope.published', 'scope.activated', 'metric.activated']);
 const DEFAULT_DECISIONS = new Set(['requires-review', 'in-scope', 'out-of-scope']);
 const RULE_DECISIONS = new Set(['in-scope', 'out-of-scope']);
 const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TASK_ID_PATTERN = /^task-[a-z0-9][a-z0-9._-]{0,127}$/i;
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
+const METRIC_CONTRACT_VERSION = 'V1.0';
+const STATISTICAL_DEFINITION_VERSION = 'V1.0';
 const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i,
   /authorization\s*[:=]\s*bearer\s+\S+/i,
@@ -96,7 +99,7 @@ function activationApproval(options, filePath) {
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
   if (!TASK_ID_PATTERN.test(options.taskId ?? '')
     || !HASH_PATTERN.test(options.decisionContextHash ?? '')) {
-    throw new Error('服务范围激活必须绑定已批准 TaskRun 和 decisionContextHash');
+    throw new Error('治理激活必须绑定已批准 TaskRun 和 decisionContextHash');
   }
   const task = readTaskRun({ stateRoot, taskId: options.taskId }).task;
   const gate = task.decisionGate;
@@ -112,7 +115,7 @@ function activationApproval(options, filePath) {
     || gate.decisionContextHash !== options.decisionContextHash
     || !gate.signals?.some((signal) => signal.kind === 'high-risk')
     || !targetMatches) {
-    throw new Error('服务范围激活缺少匹配目标文件的 metrics/governance 用户确认');
+    throw new Error('治理激活缺少匹配目标文件的 metrics/governance 用户确认');
   }
   return {
     taskId: options.taskId,
@@ -135,6 +138,7 @@ function buildState(filePath) {
   const registry = readRawRegistry(filePath);
   const versions = new Map();
   const activations = [];
+  const metricActivations = [];
   let previousEventHash = null;
   registry.events.forEach((event, index) => {
     const { eventHash: storedHash, ...unsignedEvent } = event ?? {};
@@ -161,7 +165,7 @@ function buildState(filePath) {
         publishedAt: event.occurredAt,
         eventId: event.eventId
       });
-    } else {
+    } else if (event.eventType === 'scope.activated') {
       const version = versions.get(event.data?.version);
       if (!version
         || event.data?.contractHash !== version.contractHash
@@ -175,14 +179,36 @@ function buildState(filePath) {
         activatedAt: event.occurredAt,
         eventId: event.eventId
       });
+    } else {
+      const activeScope = activations.at(-1);
+      if (event.data?.metricContractVersion !== METRIC_CONTRACT_VERSION
+        || event.data?.statisticalDefinitionVersion !== STATISTICAL_DEFINITION_VERSION
+        || event.data?.serviceScopeVersion !== activeScope?.version
+        || event.data?.serviceScopeContractHash !== activeScope?.contractHash
+        || !HASH_PATTERN.test(event.data?.authorityBaselineHash ?? '')
+        || !TASK_ID_PATTERN.test(event.data?.approval?.taskId ?? '')
+        || !HASH_PATTERN.test(event.data?.approval?.decisionContextHash ?? '')
+        || metricActivations.length > 0) {
+        throw new Error('指标契约激活事件引用无效');
+      }
+      metricActivations.push({
+        metricContractVersion: METRIC_CONTRACT_VERSION,
+        statisticalDefinitionVersion: STATISTICAL_DEFINITION_VERSION,
+        authorityBaselineHash: event.data.authorityBaselineHash,
+        serviceScopeVersion: event.data.serviceScopeVersion,
+        serviceScopeContractHash: event.data.serviceScopeContractHash,
+        activatedAt: event.occurredAt,
+        eventId: event.eventId
+      });
     }
     previousEventHash = storedHash;
   });
-  return { registry, versions, activations };
+  return { registry, versions, activations, metricActivations };
 }
 
 function view(filePath, state) {
   const activeVersion = state.activations.at(-1)?.version ?? null;
+  const metricActivation = state.metricActivations.at(-1) ?? null;
   return {
     serviceScope: {
       schemaVersion: 1,
@@ -192,6 +218,12 @@ function view(filePath, state) {
       activations: state.activations,
       eventCount: state.registry.events.length,
       lastEventHash: state.registry.events.at(-1)?.eventHash ?? null
+    },
+    metricContract: {
+      activeVersion: metricActivation?.metricContractVersion ?? null,
+      statisticalDefinitionVersion: metricActivation?.statisticalDefinitionVersion ?? null,
+      activation: metricActivation,
+      activations: state.metricActivations
     },
     events: state.registry.events,
     registryFile: filePath
@@ -252,6 +284,29 @@ export function activateServiceScope(options = {}) {
   appendEvent(filePath, state, 'scope.activated', {
     version,
     contractHash: published.contractHash,
+    approval
+  });
+  return { ...readServiceScopes({ registryFile: filePath }), idempotent: false };
+}
+
+export function activateMetricContractV1(options = {}) {
+  const filePath = registryPath(options.registryFile);
+  const state = buildState(filePath);
+  const activeScope = state.activations.at(-1);
+  if (!activeScope) {
+    throw new Error('指标契约 V1.0 激活前必须先激活 serviceScopeVersion');
+  }
+  const approval = activationApproval(options, filePath);
+  if (state.metricActivations.at(-1)?.metricContractVersion === METRIC_CONTRACT_VERSION) {
+    return { ...view(filePath, state), idempotent: true };
+  }
+  const authority = authorityBaselineSnapshot(SYSTEM_ROOT);
+  appendEvent(filePath, state, 'metric.activated', {
+    metricContractVersion: METRIC_CONTRACT_VERSION,
+    statisticalDefinitionVersion: STATISTICAL_DEFINITION_VERSION,
+    authorityBaselineHash: authority.sha256,
+    serviceScopeVersion: activeScope.version,
+    serviceScopeContractHash: activeScope.contractHash,
     approval
   });
   return { ...readServiceScopes({ registryFile: filePath }), idempotent: false };

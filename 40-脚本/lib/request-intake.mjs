@@ -240,7 +240,12 @@ export function receiveRequest(options = {}) {
     && request.contentHash === contentHash
     && request.deduplication.status === 'unique'
   ));
-  const scope = readServiceScopes({ registryFile: options.serviceScopeRegistry }).serviceScope;
+  const governance = readServiceScopes({ registryFile: options.serviceScopeRegistry });
+  const scope = governance.serviceScope;
+  const metricContractVersion = governance.metricContract.activeVersion
+    ?? LEGACY_CONTRACT_VERSION;
+  const statisticalDefinitionVersion = governance.metricContract.statisticalDefinitionVersion
+    ?? LEGACY_CONTRACT_VERSION;
   const activeScope = scope.activeVersion
     ? scope.versions.find((item) => item.contract.version === scope.activeVersion)
     : null;
@@ -253,6 +258,8 @@ export function receiveRequest(options = {}) {
       summary,
       sourceReference: 'request:' + requestId,
       contentHash,
+      metricContractVersion,
+      statisticalDefinitionVersion,
       serviceScopeVersion: scope.activeVersion ?? LEGACY_CONTRACT_VERSION,
       serviceScopeRegistry: options.serviceScopeRegistry
     });

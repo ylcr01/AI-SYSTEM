@@ -198,10 +198,14 @@ function rootTaskFromEvents(events) {
   const summary = normalizeSummary(created.data?.summary);
   const sourceReference = normalizeSourceReference(created.data?.sourceReference);
   const contentHash = normalizeContentHash(created.data?.contentHash);
+  const legacyMetricBinding = versions?.metricContractVersion === LEGACY_CONTRACT_VERSION
+    && versions?.statisticalDefinitionVersion === LEGACY_CONTRACT_VERSION;
+  const v1MetricBinding = versions?.metricContractVersion === 'V1.0'
+    && versions?.statisticalDefinitionVersion === 'V1.0';
   if (summary !== created.data.summary
     || !isKnownAuthorityBaselineVersion(versions?.constitutionVersion)
-    || versions?.metricContractVersion !== LEGACY_CONTRACT_VERSION
-    || versions?.statisticalDefinitionVersion !== LEGACY_CONTRACT_VERSION
+    || (!legacyMetricBinding && !v1MetricBinding)
+    || (v1MetricBinding && versions?.serviceScopeVersion === LEGACY_CONTRACT_VERSION)
     || (versions?.serviceScopeVersion !== LEGACY_CONTRACT_VERSION
       && !SERVICE_SCOPE_VERSION_PATTERN.test(versions?.serviceScopeVersion ?? ''))) {
     throw new Error('RootTask 创建事件版本或安全字段无效');
@@ -457,6 +461,7 @@ function rootTaskFromEvents(events) {
     contentHash,
     versions,
     metricSample: false,
+    metricContractBound: v1MetricBinding,
     executableBaselineAt: executableBaseline?.executableBaselineAt ?? null,
     executionBaseline: executableBaseline ? {
       ...executableBaseline,
@@ -539,17 +544,26 @@ export function createRootTask(options = {}) {
   const serviceScopeVersion = options.serviceScopeVersion ?? LEGACY_CONTRACT_VERSION;
   const statisticalDefinitionVersion = options.statisticalDefinitionVersion
     ?? LEGACY_CONTRACT_VERSION;
-  if (metricContractVersion !== LEGACY_CONTRACT_VERSION
-    || statisticalDefinitionVersion !== LEGACY_CONTRACT_VERSION) {
-    throw new Error('RootTask V1.0 正式样本尚未激活，只允许 legacy/unavailable 指标口径');
+  const legacyMetricBinding = metricContractVersion === LEGACY_CONTRACT_VERSION
+    && statisticalDefinitionVersion === LEGACY_CONTRACT_VERSION;
+  const v1MetricBinding = metricContractVersion === 'V1.0'
+    && statisticalDefinitionVersion === 'V1.0';
+  if (!legacyMetricBinding && !v1MetricBinding) {
+    throw new Error('RootTask V1.0 正式样本尚未激活或版本未成对绑定');
   }
+  const governance = serviceScopeVersion !== LEGACY_CONTRACT_VERSION || v1MetricBinding
+    ? readServiceScopes({ registryFile: options.serviceScopeRegistry })
+    : null;
   if (serviceScopeVersion !== LEGACY_CONTRACT_VERSION) {
-    const activeScope = readServiceScopes({
-      registryFile: options.serviceScopeRegistry
-    }).serviceScope.activeVersion;
-    if (activeScope !== serviceScopeVersion) {
+    if (governance.serviceScope.activeVersion !== serviceScopeVersion) {
       throw new Error('RootTask 只能绑定当前已激活的 serviceScopeVersion');
     }
+  }
+  if (v1MetricBinding
+    && (serviceScopeVersion === LEGACY_CONTRACT_VERSION
+      || governance.metricContract.activeVersion !== 'V1.0'
+      || governance.metricContract.statisticalDefinitionVersion !== 'V1.0')) {
+    throw new Error('RootTask V1.0 正式样本尚未激活');
   }
   const summary = normalizeSummary(options.summary);
   appendEvent(stateRoot, rootTaskId, 'root.created', {

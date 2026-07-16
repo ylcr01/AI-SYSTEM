@@ -20,6 +20,7 @@ import {
   receiveRequest
 } from './lib/request-intake.mjs';
 import {
+  activateMetricContractV1,
   activateServiceScope,
   publishServiceScope,
   readServiceScopes
@@ -168,6 +169,7 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs accept --root-task-id <id> --decision passed|rejected --evidence-ref <ref> [--criteria-hash <sha256> --criteria-decision passed|failed --criteria-evidence-ref <ref> --task-scope-version <integer> --residual-risk-event-id <id> --no-unauthorized-side-effects true|false --no-business-ambiguity true|false]
   node ./40-脚本/task-lifecycle.mjs scope-publish --scope-file <json> [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs scope-activate --scope-version <version> --task-id <id> --decision-context-hash <hash> [--scope-registry <path>]
+  node ./40-脚本/task-lifecycle.mjs metrics-activate --task-id <id> --decision-context-hash <hash> [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs scope-show [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs request-receive --intent <summary> --source-ref <ref> --content-hash <sha256>
   node ./40-脚本/task-lifecycle.mjs request-decide --request-id <id> --decision accepted|rejected --scope-decision in-scope|out-of-scope|requires-review --evidence-ref <ref>
@@ -183,7 +185,8 @@ function printHelp() {
   confirm 只能确认当前 decisionContextHash，上下文变化后原确认失效。
 
 RootTask 过渡约束:
-  root-create 只建立 legacy/unavailable 基础记录，不激活指标契约 V1.0 正式样本。
+  root-create 默认建立 legacy/unavailable 记录；显式 V1.0 必须成对绑定已受控激活的指标契约和统计口径。
+  request-receive 自动绑定接收时有效的服务范围与指标版本，既有 RootTask 不回填。
   start 默认按目标创建 RootTask；同一用户目标的后续 TaskRun 用 --root-task-id 显式复用。
 
 finish 可选参数:
@@ -216,6 +219,13 @@ try {
     result = activateServiceScope({
       registryFile: optionalString('scope-registry'),
       version: required('scope-version'),
+      stateRoot: optionalString('state-root'),
+      taskId: required('task-id'),
+      decisionContextHash: required('decision-context-hash')
+    });
+  } else if (command === 'metrics-activate') {
+    result = activateMetricContractV1({
+      registryFile: optionalString('scope-registry'),
       stateRoot: optionalString('state-root'),
       taskId: required('task-id'),
       decisionContextHash: required('decision-context-hash')

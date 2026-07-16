@@ -37,8 +37,13 @@ function fixture() {
     { timestamp: at(9000), type: 'event_msg', payload: { type: 'agent_reasoning', text: 'super secret reasoning' } },
     { timestamp: at(10000), type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20, reasoning_output_tokens: 5, total_tokens: 120 }, last_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20, reasoning_output_tokens: 5, total_tokens: 120 }, model_context_window: 200000 } } },
     { timestamp: at(11000), type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call-finish', name: 'exec', input: finishInput } },
-    { timestamp: at(12000), type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call-finish', output: `Exit code: 0\nOutput:\n${JSON.stringify({ task: { taskId: taskRunId } })}` } },
-    { timestamp: at(73000), type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-test', completed_at: start + 73000, duration_ms: 73000, time_to_first_token_ms: 3000, last_agent_message: 'super secret final' } }
+    { timestamp: at(12000), type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call-finish', output: 'Script running with cell ID 138\nWall time 10.0 seconds\nOutput:\n' } },
+    { timestamp: at(13000), type: 'response_item', payload: { type: 'function_call', call_id: 'call-wait', name: 'wait', arguments: JSON.stringify({ cell_id: '138', yield_time_ms: 10000 }) } },
+    { timestamp: at(14000), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call-wait', output: [
+      { type: 'input_text', text: 'Script completed\nWall time: 0.3 seconds' },
+      { type: 'input_text', text: `Exit code: 0\nOutput:\n${JSON.stringify({ task: { taskId: taskRunId } })}` }
+    ] } },
+    { timestamp: at(75000), type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-test', completed_at: start + 75000, duration_ms: 75000, time_to_first_token_ms: 3000, last_agent_message: 'super secret final' } }
   ];
   return {
     temporaryRoot,
@@ -56,7 +61,7 @@ test('transcript parser keeps actual usage separate from estimates and removes p
   assert.equal(parsed.tasks.length, 1);
   const task = parsed.tasks[0];
   assert.equal(task.status, 'completed');
-  assert.equal(task.timing.taskWallMs, 73000);
+  assert.equal(task.timing.taskWallMs, 75000);
   assert.equal(task.timing.timeToFirstTokenMs, 3000);
   assert.equal(task.tokens.providerUsage.total_tokens, 120);
   assert.equal(task.tokens.confidence, 'actual');
@@ -74,9 +79,12 @@ test('transcript parser keeps actual usage separate from estimates and removes p
 test('transcript parser ignores a lifecycle output with a different task id', () => {
   const sample = fixture();
   const rows = sample.content.trim().split(/\r?\n/).map((line) => JSON.parse(line));
-  const output = rows.find((row) => row.payload?.call_id === 'call-finish'
-    && row.payload?.type === 'custom_tool_call_output');
-  output.payload.output = output.payload.output.replace(sample.taskRunId, 'task-different-output');
+  const output = rows.find((row) => row.payload?.call_id === 'call-wait'
+    && row.payload?.type === 'function_call_output');
+  output.payload.output = output.payload.output.map((item) => ({
+    ...item,
+    text: item.text.replace(sample.taskRunId, 'task-different-output')
+  }));
   const mismatched = rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
   const parsed = parseTranscript(mismatched, { transcriptPath: sample.transcriptPath });
   assert.deepEqual(parsed.tasks[0].taskRunReferences, []);

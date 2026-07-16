@@ -21,6 +21,12 @@ function asText(value) {
   if (value === undefined || value === null) {
     return '';
   }
+  if (Array.isArray(value)) {
+    return value.map(asText).filter(Boolean).join('\n');
+  }
+  if (typeof value === 'object' && typeof value.text === 'string') {
+    return value.text;
+  }
   return JSON.stringify(value);
 }
 
@@ -220,6 +226,14 @@ function outputConfirmsTaskRun(output, reference) {
   return new RegExp(`["']taskId["']\\s*:\\s*["']${taskId}["']`).test(output);
 }
 
+function yieldedCellId(output) {
+  return output.match(/Script running with cell ID\s+([A-Za-z0-9._-]+)/i)?.[1] ?? null;
+}
+
+function waitedCellId(input) {
+  return input.match(/["']?cell_id["']?\s*:\s*["']?([A-Za-z0-9._-]+)/i)?.[1] ?? null;
+}
+
 function createTask(payload, occurredAt, session, baselineUsage) {
   const turnId = payload.turn_id;
   return {
@@ -310,12 +324,13 @@ function pairToolOutput(task, payload, occurredAt) {
   call.status = outcome.status;
   call.exitCode = outcome.exitCode;
   call.output = outputStats;
+  call._yieldedCellId = yieldedCellId(output);
   if (call.status === 'completed' && outputConfirmsTaskRun(output, call._taskRunReference)) {
     task.taskRunReferences.push({
       taskId: call._taskRunReference.taskId,
       action: call._taskRunReference.action,
       callId: call.callId,
-      startedAt: call.startedAt,
+      startedAt: call._taskRunStartedAt ?? call.startedAt,
       completedAt: call.completedAt,
       confidence: 'actual'
     });
@@ -334,6 +349,11 @@ function pairToolOutput(task, payload, occurredAt) {
 function addToolCall(task, payload, occurredAt, inputField) {
   const input = asText(payload[inputField]);
   const operations = extractToolOperations(input);
+  const directTaskRunReference = taskRunFinishReference(input);
+  const cellId = payload.name === 'wait' ? waitedCellId(input) : null;
+  const pendingCall = cellId
+    ? [...task.tools].reverse().find((tool) => tool._yieldedCellId === cellId && tool._taskRunReference)
+    : null;
   const call = {
     callId: payload.call_id ?? payload.id,
     name: payload.name ?? 'unknown',
@@ -348,7 +368,9 @@ function addToolCall(task, payload, occurredAt, inputField) {
     isRead: isReadLikeTool(input, operations),
     isValidation: isValidationTool(input),
     isContextResolution: /build-context\.mjs/i.test(input),
-    _taskRunReference: taskRunFinishReference(input),
+    _taskRunReference: directTaskRunReference ?? pendingCall?._taskRunReference ?? null,
+    _taskRunStartedAt: directTaskRunReference ? occurredAt : pendingCall?._taskRunStartedAt ?? null,
+    _yieldedCellId: null,
     _inputText: input
   };
   task.tools.push(call);
@@ -496,6 +518,8 @@ function finalizeTask(task) {
   for (const tool of task.tools) {
     delete tool._inputText;
     delete tool._taskRunReference;
+    delete tool._taskRunStartedAt;
+    delete tool._yieldedCellId;
   }
   delete task._eventTimes;
   delete task._providerFinal;

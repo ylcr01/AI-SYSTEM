@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from './lib/args.mjs';
 import {
+  adjustTimeBudget,
   createRootTask,
+  freezeExecutableBaseline,
   readRootTask,
   recordAcceptance,
-  recordDelivery
+  recordDelivery,
+  recordScopeChange
 } from './lib/root-task.mjs';
 import {
   decideRequest,
@@ -152,6 +155,9 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs start --cwd <path> --intent <summary> [--system-area <area>] [--authority-change read-only|amendment] [--proposal-id <evo-id>]
   node ./40-脚本/task-lifecycle.mjs root-create --intent <summary> --source-ref <ref> --content-hash <sha256>
   node ./40-脚本/task-lifecycle.mjs root-show --root-task-id <id>
+  node ./40-脚本/task-lifecycle.mjs baseline-freeze --root-task-id <id> --scope-hash <sha256> --acceptance-hash <sha256> --budget-ms <integer> --budget-source user-agreed|cohort-baseline --evidence-ref <ref>
+  node ./40-脚本/task-lifecycle.mjs scope-change --root-task-id <id> --scope-hash <sha256> --change-kind non-material|material --evidence-ref <ref> [--successor-root-task-id <id>]
+  node ./40-脚本/task-lifecycle.mjs budget-adjust --root-task-id <id> --budget-ms <integer> --confirmation-ref <ref>
   node ./40-脚本/task-lifecycle.mjs deliver --task-id <id> --evidence-ref <ref>
   node ./40-脚本/task-lifecycle.mjs accept --root-task-id <id> --decision passed|rejected --evidence-ref <ref>
   node ./40-脚本/task-lifecycle.mjs scope-publish --scope-file <json> [--scope-registry <path>]
@@ -253,6 +259,32 @@ try {
     result = readRootTask({
       stateRoot: optionalString('state-root'),
       rootTaskId: required('root-task-id')
+    });
+  } else if (command === 'baseline-freeze') {
+    result = freezeExecutableBaseline({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: required('root-task-id'),
+      scopeHash: required('scope-hash'),
+      acceptanceCriteriaHash: required('acceptance-hash'),
+      budgetMs: optionalNumber('budget-ms'),
+      budgetSource: required('budget-source'),
+      evidenceReference: required('evidence-ref')
+    });
+  } else if (command === 'scope-change') {
+    result = recordScopeChange({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: required('root-task-id'),
+      scopeHash: required('scope-hash'),
+      changeKind: required('change-kind'),
+      successorRootTaskId: optionalString('successor-root-task-id'),
+      evidenceReference: required('evidence-ref')
+    });
+  } else if (command === 'budget-adjust') {
+    result = adjustTimeBudget({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: required('root-task-id'),
+      budgetMs: optionalNumber('budget-ms'),
+      confirmationReference: required('confirmation-ref')
     });
   } else if (command === 'deliver') {
     result = recordDelivery({

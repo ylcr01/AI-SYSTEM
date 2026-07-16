@@ -19,8 +19,13 @@ const SOURCE_REFERENCE_PATTERN = /^[a-z0-9][a-z0-9._:/#-]{0,255}$/i;
 const SERVICE_SCOPE_VERSION_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
 const ACCEPTANCE_DECISIONS = new Set(['passed', 'rejected']);
+const BUDGET_SOURCES = new Set(['user-agreed', 'cohort-baseline']);
+const SCOPE_CHANGE_KINDS = new Set(['non-material', 'material']);
 const EVENT_TYPES = new Set([
   'root.created',
+  'executable-baseline.frozen',
+  'scope.changed',
+  'budget.adjusted',
   'task-run.linked',
   'task-run.finished',
   'delivery.recorded',
@@ -75,6 +80,20 @@ function normalizeContentHash(value) {
     throw new Error('RootTask 内容哈希必须是 SHA-256 十六进制值');
   }
   return value.toLowerCase();
+}
+
+function normalizeBudgetMs(value) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error('RootTask 时间预算必须是正的安全整数毫秒值');
+  }
+  return value;
+}
+
+function normalizeBudgetSource(value) {
+  if (!BUDGET_SOURCES.has(value)) {
+    throw new Error('RootTask 首次预算来源必须是 user-agreed 或 cohort-baseline');
+  }
+  return value;
 }
 
 function summaryContentHash(summary) {
@@ -167,7 +186,83 @@ function rootTaskFromEvents(events) {
   const taskRunResults = [];
   const deliveries = [];
   const acceptances = [];
+  let executableBaseline = null;
+  const scopeVersions = [];
+  const budgetAdjustments = [];
   for (const event of events.slice(1)) {
+    if (event.eventType === 'executable-baseline.frozen') {
+      if (executableBaseline || taskRunResults.length > 0
+        || event.data?.scopeVersion !== 1) {
+        throw new Error('RootTask 可执行基线冻结事件无效');
+      }
+      executableBaseline = {
+        eventId: event.eventId,
+        executableBaselineAt: event.occurredAt,
+        acceptanceCriteriaHash: normalizeContentHash(event.data?.acceptanceCriteriaHash),
+        evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+        budgetMs: normalizeBudgetMs(event.data?.budgetMs),
+        budgetSource: normalizeBudgetSource(event.data?.budgetSource)
+      };
+      scopeVersions.push({
+        eventId: event.eventId,
+        version: 1,
+        scopeHash: normalizeContentHash(event.data?.scopeHash),
+        changeKind: 'initial',
+        evidenceReference: executableBaseline.evidenceReference,
+        successorRootTaskId: null,
+        recordedAt: event.occurredAt
+      });
+      continue;
+    }
+    if (event.eventType === 'scope.changed') {
+      const previous = scopeVersions.at(-1);
+      const changeKind = event.data?.changeKind;
+      const successorRootTaskId = event.data?.successorRootTaskId ?? null;
+      if (!executableBaseline
+        || scopeVersions.some((item) => item.changeKind === 'material')
+        || !SCOPE_CHANGE_KINDS.has(changeKind)
+        || event.data?.fromVersion !== previous?.version
+        || event.data?.toVersion !== previous.version + 1
+        || (changeKind === 'non-material' && successorRootTaskId !== null)
+        || (changeKind === 'material'
+          && (!ROOT_TASK_ID_PATTERN.test(successorRootTaskId ?? '')
+            || successorRootTaskId === created.rootTaskId))) {
+        throw new Error('RootTask 范围版本事件无效');
+      }
+      scopeVersions.push({
+        eventId: event.eventId,
+        version: event.data.toVersion,
+        scopeHash: normalizeContentHash(event.data?.scopeHash),
+        changeKind,
+        evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+        successorRootTaskId,
+        recordedAt: event.occurredAt
+      });
+      continue;
+    }
+    if (event.eventType === 'budget.adjusted') {
+      const currentBudgetMs = budgetAdjustments.at(-1)?.toBudgetMs
+        ?? executableBaseline?.budgetMs;
+      if (!executableBaseline
+        || scopeVersions.some((item) => item.changeKind === 'material')
+        || event.data?.fromBudgetMs !== currentBudgetMs
+        || event.data?.confirmedBy !== 'user') {
+        throw new Error('RootTask 预算调整事件无效');
+      }
+      const toBudgetMs = normalizeBudgetMs(event.data?.toBudgetMs);
+      if (toBudgetMs === currentBudgetMs) {
+        throw new Error('RootTask 预算调整必须改变补充预算');
+      }
+      budgetAdjustments.push({
+        eventId: event.eventId,
+        fromBudgetMs: currentBudgetMs,
+        toBudgetMs,
+        confirmedBy: 'user',
+        confirmationReference: normalizeSourceReference(event.data?.confirmationReference),
+        adjustedAt: event.occurredAt
+      });
+      continue;
+    }
     const taskId = assertTaskId(event.data?.taskId);
     if (event.eventType === 'task-run.linked') {
       if (taskRunIds.includes(taskId)) {
@@ -241,6 +336,23 @@ function rootTaskFromEvents(events) {
     contentHash,
     versions,
     metricSample: false,
+    executableBaselineAt: executableBaseline?.executableBaselineAt ?? null,
+    executionBaseline: executableBaseline ? {
+      ...executableBaseline,
+      scope: {
+        currentVersion: scopeVersions.at(-1).version,
+        status: scopeVersions.at(-1).changeKind === 'material' ? 'superseded' : 'active',
+        versions: scopeVersions
+      },
+      budget: {
+        firstFrozenMs: executableBaseline.budgetMs,
+        source: executableBaseline.budgetSource,
+        frozenAt: executableBaseline.executableBaselineAt,
+        currentSupplementalMs: budgetAdjustments.at(-1)?.toBudgetMs
+          ?? executableBaseline.budgetMs,
+        adjustments: budgetAdjustments
+      }
+    } : null,
     taskRunIds,
     outcome: {
       state: currentAcceptance?.decision === 'passed'
@@ -324,6 +436,128 @@ export function createRootTask(options = {}) {
     }
   });
   return readRootTask({ stateRoot, rootTaskId });
+}
+
+export function freezeExecutableBaseline(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  const data = {
+    scopeVersion: 1,
+    scopeHash: normalizeContentHash(options.scopeHash),
+    acceptanceCriteriaHash: normalizeContentHash(options.acceptanceCriteriaHash),
+    budgetMs: normalizeBudgetMs(options.budgetMs),
+    budgetSource: normalizeBudgetSource(options.budgetSource),
+    evidenceReference: normalizeSourceReference(options.evidenceReference)
+  };
+  const current = readRootTask({ stateRoot, rootTaskId });
+  if (current.rootTask.executionBaseline) {
+    const baseline = current.rootTask.executionBaseline;
+    const existing = {
+      scopeVersion: 1,
+      scopeHash: baseline.scope.versions[0].scopeHash,
+      acceptanceCriteriaHash: baseline.acceptanceCriteriaHash,
+      budgetMs: baseline.budget.firstFrozenMs,
+      budgetSource: baseline.budget.source,
+      evidenceReference: baseline.evidenceReference
+    };
+    if (JSON.stringify(existing) !== JSON.stringify(data)) {
+      throw new Error('RootTask 可执行基线和首次预算已经冻结，不能重置');
+    }
+    return { ...current, idempotent: true };
+  }
+  const linkedResultKnown = current.rootTask.taskRunIds.some((taskId) => {
+    const task = readTaskRun({ stateRoot, taskId }).task;
+    return TERMINAL_STATUSES.has(task.status) || Boolean(task.finishedAt);
+  });
+  if (current.rootTask.outcome.taskRuns.terminal > 0 || linkedResultKnown) {
+    throw new Error('RootTask 已产生 TaskRun 结果，不能事后冻结可执行基线或时间预算');
+  }
+  appendEvent(stateRoot, rootTaskId, 'executable-baseline.frozen', data);
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
+export function recordScopeChange(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  const changeKind = options.changeKind;
+  if (!SCOPE_CHANGE_KINDS.has(changeKind)) {
+    throw new Error('RootTask 范围变化类型必须是 non-material 或 material');
+  }
+  const scopeHash = normalizeContentHash(options.scopeHash);
+  const evidenceReference = normalizeSourceReference(options.evidenceReference);
+  const successorRootTaskId = changeKind === 'material'
+    ? assertRootTaskId(options.successorRootTaskId)
+    : null;
+  if (successorRootTaskId === rootTaskId) {
+    throw new Error('实质性范围变化必须建立新的 RootTask');
+  }
+  if (changeKind === 'material') {
+    readRootTask({ stateRoot, rootTaskId: successorRootTaskId });
+  } else if (options.successorRootTaskId) {
+    throw new Error('非实质范围变化不能关联 successorRootTaskId');
+  }
+  const current = readRootTask({ stateRoot, rootTaskId });
+  const baseline = current.rootTask.executionBaseline;
+  if (!baseline) {
+    throw new Error('RootTask 必须先冻结可执行基线才能记录范围变化');
+  }
+  const previous = baseline.scope.versions.at(-1);
+  const comparable = { scopeHash, changeKind, evidenceReference, successorRootTaskId };
+  const existing = {
+    scopeHash: previous.scopeHash,
+    changeKind: previous.changeKind,
+    evidenceReference: previous.evidenceReference,
+    successorRootTaskId: previous.successorRootTaskId
+  };
+  if (baseline.scope.status === 'superseded') {
+    if (JSON.stringify(existing) === JSON.stringify(comparable)) {
+      return { ...current, idempotent: true };
+    }
+    throw new Error('RootTask 已由实质性范围变化替代，不能继续修改范围');
+  }
+  if (scopeHash === previous.scopeHash) {
+    if (JSON.stringify(existing) === JSON.stringify(comparable)) {
+      return { ...current, idempotent: true };
+    }
+    throw new Error('RootTask 范围哈希未变化，不能创建新的范围版本');
+  }
+  appendEvent(stateRoot, rootTaskId, 'scope.changed', {
+    fromVersion: previous.version,
+    toVersion: previous.version + 1,
+    ...comparable
+  });
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
+export function adjustTimeBudget(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  const toBudgetMs = normalizeBudgetMs(options.budgetMs);
+  const confirmationReference = normalizeSourceReference(options.confirmationReference);
+  const current = readRootTask({ stateRoot, rootTaskId });
+  const baseline = current.rootTask.executionBaseline;
+  if (!baseline) {
+    throw new Error('RootTask 必须先冻结可执行基线才能调整补充预算');
+  }
+  if (baseline.scope.status === 'superseded') {
+    throw new Error('RootTask 已由实质性范围变化替代，不能继续调整预算');
+  }
+  const fromBudgetMs = baseline.budget.currentSupplementalMs;
+  const latest = baseline.budget.adjustments.at(-1);
+  if (toBudgetMs === fromBudgetMs) {
+    if (latest?.toBudgetMs === toBudgetMs
+      && latest.confirmationReference === confirmationReference) {
+      return { ...current, idempotent: true };
+    }
+    throw new Error('RootTask 补充预算没有变化');
+  }
+  appendEvent(stateRoot, rootTaskId, 'budget.adjusted', {
+    fromBudgetMs,
+    toBudgetMs,
+    confirmedBy: 'user',
+    confirmationReference
+  });
+  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
 
 export function removeNewRootTask(options = {}) {

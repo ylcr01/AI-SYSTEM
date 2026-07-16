@@ -10,6 +10,10 @@ import {
   isKnownAuthorityBaselineVersion
 } from '../40-脚本/lib/authority-baseline.mjs';
 import { SYSTEM_ROOT } from '../40-脚本/lib/registry.mjs';
+import {
+  appendTaskRunEvent,
+  readTaskRun
+} from '../40-脚本/lib/task-run-store.mjs';
 
 function run(args) {
   return spawnSync(process.execPath, [
@@ -321,6 +325,145 @@ test('delivery and user acceptance events aggregate at RootTask without activati
   ]);
   assert.equal(duplicateAcceptance.status, 0, duplicateAcceptance.stderr);
   assert.equal(JSON.parse(duplicateAcceptance.stdout).idempotent, true);
+});
+
+test('executable baseline freezes first budget and versions later scope changes', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-baseline-'));
+  createRoot(stateRoot);
+  const scopeHash = hash('confirmed scope v1');
+  const acceptanceHash = hash('confirmed acceptance criteria');
+  const baselineArgs = [
+    'baseline-freeze', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal',
+    '--scope-hash', scopeHash,
+    '--acceptance-hash', acceptanceHash,
+    '--budget-ms', '600000',
+    '--budget-source', 'user-agreed',
+    '--evidence-ref', 'codex:baseline-confirmed'
+  ];
+  const frozen = run(baselineArgs);
+  assert.equal(frozen.status, 0, frozen.stderr);
+  const frozenRoot = JSON.parse(frozen.stdout).rootTask;
+  assert.ok(Number.isFinite(Date.parse(frozenRoot.executableBaselineAt)));
+  assert.equal(frozenRoot.executionBaseline.acceptanceCriteriaHash, acceptanceHash);
+  assert.equal(frozenRoot.executionBaseline.scope.currentVersion, 1);
+  assert.equal(frozenRoot.executionBaseline.scope.versions[0].scopeHash, scopeHash);
+  assert.equal(frozenRoot.executionBaseline.budget.firstFrozenMs, 600000);
+  assert.equal(frozenRoot.executionBaseline.budget.currentSupplementalMs, 600000);
+  assert.equal(frozenRoot.metricSample, false);
+  assert.equal(frozenRoot.outcome.northStar.confidence, 'unavailable');
+
+  const repeated = run(baselineArgs);
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.equal(JSON.parse(repeated.stdout).idempotent, true);
+  const reset = run([
+    ...baselineArgs.slice(0, baselineArgs.indexOf('--budget-ms') + 1),
+    '900000',
+    ...baselineArgs.slice(baselineArgs.indexOf('--budget-ms') + 2)
+  ]);
+  assert.equal(reset.status, 1);
+  assert.match(reset.stderr, /不能重置/);
+
+  const adjusted = run([
+    'budget-adjust', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal',
+    '--budget-ms', '900000',
+    '--confirmation-ref', 'codex:user-budget-confirmed'
+  ]);
+  assert.equal(adjusted.status, 0, adjusted.stderr);
+  const adjustedBaseline = JSON.parse(adjusted.stdout).rootTask.executionBaseline;
+  assert.equal(adjustedBaseline.budget.firstFrozenMs, 600000);
+  assert.equal(adjustedBaseline.budget.currentSupplementalMs, 900000);
+  assert.equal(adjustedBaseline.budget.adjustments[0].confirmedBy, 'user');
+  const repeatedAdjustment = run([
+    'budget-adjust', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal',
+    '--budget-ms', '900000',
+    '--confirmation-ref', 'codex:user-budget-confirmed'
+  ]);
+  assert.equal(repeatedAdjustment.status, 0, repeatedAdjustment.stderr);
+  assert.equal(JSON.parse(repeatedAdjustment.stdout).idempotent, true);
+
+  const changedScopeHash = hash('confirmed scope v2 clarification');
+  const changed = run([
+    'scope-change', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal',
+    '--scope-hash', changedScopeHash,
+    '--change-kind', 'non-material',
+    '--evidence-ref', 'codex:scope-clarified'
+  ]);
+  assert.equal(changed.status, 0, changed.stderr);
+  const changedBaseline = JSON.parse(changed.stdout).rootTask.executionBaseline;
+  assert.equal(changedBaseline.scope.currentVersion, 2);
+  assert.equal(changedBaseline.scope.versions[1].changeKind, 'non-material');
+
+  createRoot(stateRoot, 'root-successor-goal');
+  const material = run([
+    'scope-change', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal',
+    '--scope-hash', hash('materially expanded goal'),
+    '--change-kind', 'material',
+    '--successor-root-task-id', 'root-successor-goal',
+    '--evidence-ref', 'codex:user-expanded-goal'
+  ]);
+  assert.equal(material.status, 0, material.stderr);
+  const superseded = JSON.parse(material.stdout).rootTask.executionBaseline.scope;
+  assert.equal(superseded.status, 'superseded');
+  assert.equal(superseded.versions[2].successorRootTaskId, 'root-successor-goal');
+  const repeatedMaterial = run([
+    'scope-change', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal',
+    '--scope-hash', hash('materially expanded goal'),
+    '--change-kind', 'material',
+    '--successor-root-task-id', 'root-successor-goal',
+    '--evidence-ref', 'codex:user-expanded-goal'
+  ]);
+  assert.equal(repeatedMaterial.status, 0, repeatedMaterial.stderr);
+  assert.equal(JSON.parse(repeatedMaterial.stdout).idempotent, true);
+  const postSupersession = run([
+    'budget-adjust', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal',
+    '--budget-ms', '1200000',
+    '--confirmation-ref', 'codex:late-budget'
+  ]);
+  assert.equal(postSupersession.status, 1);
+  assert.match(postSupersession.stderr, /不能继续调整预算/);
+});
+
+test('executable baseline cannot be frozen after TaskRun outcome is known', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-late-baseline-'));
+  const started = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-late-baseline', '--intent', '先产生结果再尝试补预算',
+    '--task-type', 'system'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  const task = JSON.parse(started.stdout).task;
+  const stored = readTaskRun({ stateRoot, taskId: task.taskId }).task;
+  appendTaskRunEvent({
+    stateRoot,
+    eventType: 'task.finished',
+    task: {
+      ...stored,
+      status: 'cancelled',
+      finishedAt: new Date().toISOString()
+    }
+  });
+  const beforeRepair = run([
+    'root-show', '--state-root', stateRoot, '--root-task-id', task.rootTaskId
+  ]);
+  assert.equal(JSON.parse(beforeRepair.stdout).rootTask.outcome.taskRuns.terminal, 0);
+  const late = run([
+    'baseline-freeze', '--state-root', stateRoot,
+    '--root-task-id', task.rootTaskId,
+    '--scope-hash', hash('late scope'),
+    '--acceptance-hash', hash('late acceptance'),
+    '--budget-ms', '600000',
+    '--budget-source', 'cohort-baseline',
+    '--evidence-ref', 'cohort:too-late'
+  ]);
+  assert.equal(late.status, 1);
+  assert.match(late.stderr, /不能事后冻结/);
 });
 
 test('RootTask event hashes expose overwritten history', () => {

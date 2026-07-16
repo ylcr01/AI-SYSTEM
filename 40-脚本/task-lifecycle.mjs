@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from './lib/args.mjs';
+import { createRootTask, readRootTask } from './lib/root-task.mjs';
 import { confirmTask, finishTask, gateTask, showTask, startTask } from './lib/task-run.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -133,6 +134,8 @@ function requiredJsonObjectFile(name) {
 function printHelp() {
   console.log(`用法:
   node ./40-脚本/task-lifecycle.mjs start --cwd <path> --intent <summary> [--system-area <area>] [--authority-change read-only|amendment] [--proposal-id <evo-id>]
+  node ./40-脚本/task-lifecycle.mjs root-create --intent <summary> --source-ref <ref> --content-hash <sha256>
+  node ./40-脚本/task-lifecycle.mjs root-show --root-task-id <id>
   node ./40-脚本/task-lifecycle.mjs gate --task-id <id> --gate-file <json>
   node ./40-脚本/task-lifecycle.mjs confirm --task-id <id> --decision-context-hash <hash> --decision approve|reject
   node ./40-脚本/task-lifecycle.mjs finish --task-id <id> --status <status>
@@ -141,6 +144,10 @@ function printHelp() {
 变更决策门禁:
   gate 根据通用信号生成 proceed|confirm|blocked 决策。
   confirm 只能确认当前 decisionContextHash，上下文变化后原确认失效。
+
+RootTask 过渡约束:
+  root-create 只建立 legacy/unavailable 基础记录，不激活指标契约 V1.0 正式样本。
+  start 可用 --root-task-id 关联已有 RootTask；不提供时保持现有 TaskRun 行为。
 
 finish 可选参数:
   --execute-checks  # 使用时必须同时显式提供 --check-profile
@@ -163,7 +170,23 @@ finish 可选参数:
 
 try {
   let result;
-  if (command === 'start') {
+  if (command === 'root-create') {
+    result = createRootTask({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: optionalString('root-task-id'),
+      summary: required('intent'),
+      sourceReference: required('source-ref'),
+      contentHash: required('content-hash'),
+      metricContractVersion: optionalString('metric-contract-version'),
+      statisticalDefinitionVersion: optionalString('statistical-definition-version'),
+      serviceScopeVersion: optionalString('service-scope-version')
+    });
+  } else if (command === 'root-show') {
+    result = readRootTask({
+      stateRoot: optionalString('state-root'),
+      rootTaskId: required('root-task-id')
+    });
+  } else if (command === 'start') {
     result = startTask({
       cwd: args.cwd,
       intent: optionalString('intent') ?? '',
@@ -171,6 +194,7 @@ try {
       template: optionalString('template'),
       cross: Boolean(args.cross),
       taskId: optionalString('task-id'),
+      rootTaskId: optionalString('root-task-id'),
       taskType: optionalString('task-type'),
       variant: optionalString('variant') ?? 'baseline',
       risk: optionalString('risk'),

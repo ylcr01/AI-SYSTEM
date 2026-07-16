@@ -13,6 +13,7 @@ import {
 import { assertKnowledgeDecisionGate, assertTaskId } from './knowledge-gate.mjs';
 import { appendOutcome, createOutcomeRecord } from './outcome.mjs';
 import { runGit, SYSTEM_ROOT } from './registry.mjs';
+import { linkTaskRun, readRootTask } from './root-task.mjs';
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
 
@@ -531,6 +532,9 @@ export function startTask(options = {}) {
   });
   const git = captureGit(context.context.gitRoot);
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
+  const rootTask = options.rootTaskId
+    ? readRootTask({ stateRoot, rootTaskId: options.rootTaskId }).rootTask
+    : null;
   const taskId = options.taskId ?? 'task-' + new Date().toISOString().replace(/[-:.TZ]/g, '')
     + '-' + crypto.randomUUID().slice(0, 8);
   const filePath = taskPath(stateRoot, taskId);
@@ -545,8 +549,19 @@ export function startTask(options = {}) {
   ];
   const now = new Date().toISOString();
   const task = {
-    schemaVersion: 3,
+    schemaVersion: 4,
     taskId,
+    rootTaskId: rootTask?.rootTaskId ?? null,
+    contractBinding: rootTask ? {
+      ...rootTask.versions,
+      confidence: 'actual'
+    } : {
+      constitutionVersion: null,
+      metricContractVersion: null,
+      statisticalDefinitionVersion: null,
+      serviceScopeVersion: null,
+      confidence: 'unavailable'
+    },
     status: 'running',
     variant: options.variant ?? 'baseline',
     startedAt: now,
@@ -593,9 +608,21 @@ export function startTask(options = {}) {
       confidence: 'unavailable',
       evidence: []
     },
-    evidence: []
+    evidence: rootTask ? [{
+      type: 'root-task',
+      rootTaskId: rootTask.rootTaskId,
+      confidence: 'actual'
+    }] : []
   };
   writeTask(filePath, task);
+  if (rootTask) {
+    try {
+      linkTaskRun({ stateRoot, rootTaskId: rootTask.rootTaskId, taskId });
+    } catch (error) {
+      fs.rmSync(filePath, { force: true });
+      throw error;
+    }
+  }
   return { task, filePath, stateRoot };
 }
 

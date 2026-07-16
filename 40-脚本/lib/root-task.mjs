@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   AUTHORITY_BASELINE,
   isKnownAuthorityBaselineVersion
 } from './authority-baseline.mjs';
 import { assertTaskId } from './knowledge-gate.mjs';
-import { SYSTEM_ROOT } from './registry.mjs';
+import { runGit, SYSTEM_ROOT } from './registry.mjs';
 import { readServiceScopes } from './service-scope.mjs';
 import { readTaskRun } from './task-run-store.mjs';
 
@@ -15,6 +16,7 @@ export const LEGACY_CONTRACT_VERSION = 'legacy/unavailable';
 const ROOT_SUMMARY_HASH_CONTEXT = 'root-task-summary-v1\0';
 const ROOT_TASK_ID_PATTERN = /^root-[a-z0-9][a-z0-9._-]{0,127}$/i;
 const CONTENT_HASH_PATTERN = /^[a-f0-9]{64}$/i;
+const GIT_OBJECT_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 const SOURCE_REFERENCE_PATTERN = /^[a-z0-9][a-z0-9._:/#-]{0,255}$/i;
 const SERVICE_SCOPE_VERSION_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
@@ -118,6 +120,67 @@ function normalizeBudgetSource(value) {
     throw new Error('RootTask 首次预算来源必须是 user-agreed 或 cohort-baseline');
   }
   return value;
+}
+
+function normalizeDeliveryArtifact(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (value?.schemaVersion !== 1
+    || value.kind !== 'git-commit'
+    || !GIT_OBJECT_PATTERN.test(value.commitSha ?? '')
+    || !GIT_OBJECT_PATTERN.test(value.treeHash ?? '')
+    || !CONTENT_HASH_PATTERN.test(value.verificationSnapshotHash ?? '')) {
+    throw new Error('RootTask 正式交付 artifact 无效');
+  }
+  return {
+    schemaVersion: 1,
+    kind: 'git-commit',
+    commitSha: value.commitSha.toLowerCase(),
+    treeHash: value.treeHash.toLowerCase(),
+    verificationSnapshotHash: value.verificationSnapshotHash.toLowerCase()
+  };
+}
+
+function gitIsAncestor(gitRoot, ancestor, descendant) {
+  const result = spawnSync('git', [
+    '-C', gitRoot, 'merge-base', '--is-ancestor', ancestor, descendant
+  ], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 5000
+  });
+  return !result.error && result.status === 0;
+}
+
+function deliveryArtifact(task, evidenceReference) {
+  const match = /^commit:([a-f0-9]{40}|[a-f0-9]{64})$/i.exec(evidenceReference);
+  if (!match) {
+    throw new Error('正式 V1.0 交付必须使用 commit:<完整 SHA> 证据引用');
+  }
+  const snapshot = task.execution?.verificationSnapshot;
+  if (task.execution?.checkProvenance !== 'internal-execution'
+    || snapshot?.source !== 'internal-execution'
+    || snapshot.gateDecisionContextHash !== task.decisionGate?.decisionContextHash
+    || !CONTENT_HASH_PATTERN.test(snapshot.snapshotHash ?? '')) {
+    throw new Error('正式 V1.0 交付缺少与当前 gate 绑定的内部检查快照');
+  }
+  const gitRoot = task.context?.context?.gitRoot;
+  const commitSha = runGit(gitRoot, ['rev-parse', match[1] + '^{commit}']);
+  const treeHash = commitSha ? runGit(gitRoot, ['rev-parse', commitSha + '^{tree}']) : null;
+  if (!commitSha || !treeHash || !gitIsAncestor(gitRoot, snapshot.baseCommit, commitSha)) {
+    throw new Error('正式 V1.0 交付 commit 无效或不是 TaskRun 基线的后代');
+  }
+  if (treeHash.toLowerCase() !== snapshot.treeHash.toLowerCase()) {
+    throw new Error('正式 V1.0 交付 commit tree 与内部检查快照不一致');
+  }
+  return normalizeDeliveryArtifact({
+    schemaVersion: 1,
+    kind: 'git-commit',
+    commitSha,
+    treeHash,
+    verificationSnapshotHash: snapshot.snapshotHash
+  });
 }
 
 function summaryContentHash(summary) {
@@ -297,14 +360,20 @@ function rootTaskFromEvents(events) {
     if (event.eventType === 'residual-risk.recorded') {
       const status = event.data?.status;
       const acceptanceReference = event.data?.acceptanceReference ?? null;
+      const deliveryEventId = event.data?.deliveryEventId ?? null;
+      const riskDelivery = deliveryEventId === null
+        ? null
+        : deliveries.find((item) => item.eventId === deliveryEventId);
       if (!executableBaseline
         || !RISK_STATUSES.has(status)
+        || (deliveryEventId !== null && !riskDelivery)
         || (status === 'user-accepted' && acceptanceReference === null)
         || (status !== 'user-accepted' && acceptanceReference !== null)) {
         throw new Error('RootTask 残留风险事件无效');
       }
       residualRisks.push({
         eventId: event.eventId,
+        deliveryEventId,
         riskHash: normalizeContentHash(event.data?.riskHash),
         status,
         evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
@@ -389,6 +458,7 @@ function rootTaskFromEvents(events) {
         eventId: event.eventId,
         taskId,
         evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
+        artifact: normalizeDeliveryArtifact(event.data?.artifact),
         deliveredAt: event.occurredAt
       });
       continue;
@@ -409,6 +479,7 @@ function rootTaskFromEvents(events) {
         || normalizeContentHash(value.criteriaHash) !== executableBaseline.acceptanceCriteriaHash
         || value.scopeVersion !== scopeVersions.at(-1)?.version
         || value.residualRiskEventId !== risk?.eventId
+        || (v1MetricBinding && risk?.deliveryEventId !== acceptedDelivery.eventId)
         || !['passed', 'failed'].includes(value.criteriaDecision)
         || typeof value.noUnauthorizedSideEffects !== 'boolean'
         || typeof value.noBusinessAmbiguity !== 'boolean') {
@@ -717,7 +788,18 @@ export function recordResidualRisk(options = {}) {
   if (!RISK_STATUSES.has(status)) {
     throw new Error('RootTask 残留风险状态无效');
   }
+  const current = readRootTask({ stateRoot, rootTaskId });
+  if (!current.rootTask.executionBaseline) {
+    throw new Error('RootTask 必须先冻结可执行基线才能记录残留风险');
+  }
+  const formalV1 = current.rootTask.versions.metricContractVersion === 'V1.0'
+    && current.rootTask.versions.statisticalDefinitionVersion === 'V1.0';
+  const delivery = current.rootTask.outcome.latestDelivery;
+  if (formalV1 && !delivery) {
+    throw new Error('正式 V1.0 残留风险必须在正式交付后记录并绑定该交付');
+  }
   const data = {
+    deliveryEventId: formalV1 ? delivery.eventId : null,
     riskHash: normalizeContentHash(options.riskHash),
     status,
     evidenceReference: normalizeSourceReference(options.evidenceReference),
@@ -728,12 +810,9 @@ export function recordResidualRisk(options = {}) {
   if ((status === 'user-accepted') !== Boolean(data.acceptanceReference)) {
     throw new Error('只有 user-accepted 残留风险必须且只能保存用户接受引用');
   }
-  const current = readRootTask({ stateRoot, rootTaskId });
-  if (!current.rootTask.executionBaseline) {
-    throw new Error('RootTask 必须先冻结可执行基线才能记录残留风险');
-  }
   const latest = current.rootTask.outcome.residualRisk.latest;
   const existing = latest ? {
+    deliveryEventId: latest.deliveryEventId,
     riskHash: latest.riskHash,
     status: latest.status,
     evidenceReference: latest.evidenceReference,
@@ -895,6 +974,8 @@ export function recordDelivery(options = {}) {
   recordTaskRunOutcome({ stateRoot, rootTaskId, taskId });
   const current = readRootTask({ stateRoot, rootTaskId });
   const evidenceReference = normalizeSourceReference(options.evidenceReference);
+  const formalV1 = current.rootTask.versions.metricContractVersion === 'V1.0'
+    && current.rootTask.versions.statisticalDefinitionVersion === 'V1.0';
   const existing = current.rootTask.outcome.deliveries.find((item) => item.taskId === taskId);
   if (existing) {
     if (existing.evidenceReference !== evidenceReference) {
@@ -909,7 +990,12 @@ export function recordDelivery(options = {}) {
     || checks.passed !== checks.total) {
     throw new Error('正式交付需要已完成 TaskRun 和至少一项全部通过的检查');
   }
-  appendEvent(stateRoot, rootTaskId, 'delivery.recorded', { taskId, evidenceReference });
+  const artifact = formalV1 ? deliveryArtifact(task, evidenceReference) : null;
+  appendEvent(stateRoot, rootTaskId, 'delivery.recorded', {
+    taskId,
+    evidenceReference,
+    artifact
+  });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
 
@@ -947,6 +1033,7 @@ export function recordAcceptance(options = {}) {
       || !Number.isSafeInteger(assessment.scopeVersion)
       || assessment.scopeVersion !== baseline.scope.currentVersion
       || assessment.residualRiskEventId !== risk.eventId
+      || (current.rootTask.metricContractBound && risk.deliveryEventId !== delivery.eventId)
       || typeof assessment.noUnauthorizedSideEffects !== 'boolean'
       || typeof assessment.noBusinessAmbiguity !== 'boolean') {
       throw new Error('V1.0 验收评估必须绑定当前标准、范围、风险和完整约束结果');

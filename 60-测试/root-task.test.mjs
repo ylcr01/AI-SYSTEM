@@ -126,7 +126,7 @@ test('formal start fails closed and explicit legacy starts can reuse one goal', 
     ]);
     assert.equal(started.status, 0, started.stderr);
     const task = JSON.parse(started.stdout).task;
-    assert.equal(task.schemaVersion, 4);
+    assert.equal(task.schemaVersion, 5);
     assert.equal(task.rootTaskId, 'root-test-goal');
     assert.equal(task.contractBinding.metricContractVersion, 'legacy/unavailable');
     assert.equal(task.contractBinding.confidence, 'actual');

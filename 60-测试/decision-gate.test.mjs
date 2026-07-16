@@ -465,3 +465,61 @@ test('task lifecycle requires a gate and invalidates approval after context chan
   assert.equal(invalidated.status, 1);
   assert.match(invalidated.stderr, /尚未获得有效确认/);
 });
+
+test('task completion rejects a staged out-of-scope change hidden by restored worktree content', () => {
+  const repository = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-gate-index-scope-'));
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-gate-index-state-'));
+  fs.mkdirSync(path.join(repository, '.ai'));
+  fs.mkdirSync(path.join(repository, 'scripts'));
+  fs.writeFileSync(path.join(repository, 'allowed.txt'), 'allowed\n');
+  fs.writeFileSync(path.join(repository, 'outside.txt'), 'original\n');
+  fs.writeFileSync(path.join(repository, 'scripts', 'check.mjs'), 'process.exit(0);\n');
+  fs.writeFileSync(path.join(repository, '.ai', 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    role: 'server',
+    checks: [{
+      name: 'scope-check',
+      command: 'node',
+      args: ['scripts/check.mjs'],
+      profiles: ['full'],
+      sideEffect: 'none'
+    }]
+  }));
+  runGit(repository, ['init']);
+  runGit(repository, ['config', 'user.email', 'codex@example.invalid']);
+  runGit(repository, ['config', 'user.name', 'Codex Test']);
+  runGit(repository, ['add', '.']);
+  runGit(repository, ['commit', '-m', 'scope fixture']);
+
+  const started = run([
+    'legacy-start', '--compatibility-reason', 'test',
+    '--state-root', stateRoot, '--cwd', repository,
+    '--intent', '验证暂存区不能绕过 gate 修改范围', '--task-type', 'server'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  const taskId = JSON.parse(started.stdout).task.taskId;
+  const gateFile = path.join(stateRoot, 'scope-gate.json');
+  fs.writeFileSync(gateFile, JSON.stringify(gateInput({
+    context: {
+      goal: '只允许修改目标文件',
+      scope: ['allowed.txt'],
+      behaviorChanges: [],
+      targetFiles: ['allowed.txt']
+    }
+  })));
+  const gated = run([
+    'gate', '--state-root', stateRoot, '--task-id', taskId, '--gate-file', gateFile
+  ]);
+  assert.equal(gated.status, 0, gated.stderr);
+
+  fs.writeFileSync(path.join(repository, 'outside.txt'), 'staged-only\n');
+  runGit(repository, ['add', 'outside.txt']);
+  fs.writeFileSync(path.join(repository, 'outside.txt'), 'original\n');
+  const rejected = run([
+    'finish', '--state-root', stateRoot, '--task-id', taskId,
+    '--status', 'completed', '--execute-checks', '--check-profile', 'full',
+    '--knowledge-decision', 'none'
+  ]);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /实际修改超出 gate targetFiles: outside.txt/);
+});

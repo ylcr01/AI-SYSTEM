@@ -118,6 +118,10 @@ function evaluateNorthStar(root, request, rootState) {
       if (task.status !== 'completed' || task.execution.checks?.status !== 'passed') {
         reasons.push('task-run-checks-not-passed');
       }
+      if (task.execution.checkProvenance !== 'internal-execution'
+        || task.execution.verificationSnapshot?.source !== 'internal-execution') {
+        reasons.push('task-run-checks-not-internal');
+      }
     } catch {
       reasons.push('task-run-evidence-missing');
     }
@@ -133,6 +137,13 @@ function evaluateNorthStar(root, request, rootState) {
   if (!root.outcome.residualRisk.latest
     || root.outcome.residualRisk.latest.status === 'unresolved') {
     reasons.push('residual-risk-not-cleared');
+  }
+  if (firstDelivery && !firstDelivery.artifact) {
+    reasons.push('delivery-artifact-not-bound');
+  }
+  if (firstDelivery
+    && root.outcome.residualRisk.latest?.deliveryEventId !== firstDelivery.eventId) {
+    reasons.push('residual-risk-delivery-mismatch');
   }
   if (baseline?.scope.status === 'superseded') {
     reasons.push('root-scope-superseded');

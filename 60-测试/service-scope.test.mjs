@@ -19,6 +19,27 @@ function run(args) {
   });
 }
 
+function prepareCleanRepository(directory) {
+  const repository = path.join(directory, 'repository');
+  fs.mkdirSync(repository);
+  fs.writeFileSync(path.join(repository, 'README.md'), 'test repository\n');
+  for (const args of [
+    ['init'],
+    ['config', 'user.email', 'codex@example.invalid'],
+    ['config', 'user.name', 'Codex Test'],
+    ['add', '.'],
+    ['commit', '-m', 'test fixture']
+  ]) {
+    const result = spawnSync('git', ['-C', repository, ...args], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10000
+    });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  return repository;
+}
+
 function contract(version, summary = '处理个人和小团队的软件工程任务') {
   return {
     schemaVersion: 1,
@@ -192,6 +213,7 @@ test('metric V1 activation binds new roots without rewriting history', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-metric-activation-'));
   const registry = path.join(directory, 'service-scopes.json');
   const stateRoot = path.join(directory, 'request-state');
+  const repository = prepareCleanRepository(directory);
   const approval = approveActivation(directory, registry);
 
   const noScope = run(metricActivationArgs(registry, approval));
@@ -245,7 +267,7 @@ test('metric V1 activation binds new roots without rewriting history', () => {
 
   const pendingStart = run([
     'start', '--state-root', stateRoot, '--scope-registry', registry,
-    '--cwd', SYSTEM_ROOT, '--task-id', 'task-metric-pending',
+    '--cwd', repository, '--task-id', 'task-metric-pending',
     '--root-task-id', v1RootId, '--intent', '未决策请求不能启动'
   ]);
   assert.equal(pendingStart.status, 1);
@@ -259,7 +281,7 @@ test('metric V1 activation binds new roots without rewriting history', () => {
   assert.equal(decided.status, 0, decided.stderr);
   const missingBaseline = run([
     'start', '--state-root', stateRoot, '--scope-registry', registry,
-    '--cwd', SYSTEM_ROOT, '--task-id', 'task-metric-no-baseline',
+    '--cwd', repository, '--task-id', 'task-metric-no-baseline',
     '--root-task-id', v1RootId, '--intent', '未冻结基线不能启动'
   ]);
   assert.equal(missingBaseline.status, 1);
@@ -275,7 +297,7 @@ test('metric V1 activation binds new roots without rewriting history', () => {
 
   const started = run([
     'start', '--state-root', stateRoot, '--scope-registry', registry,
-    '--cwd', SYSTEM_ROOT,
+    '--cwd', repository,
     '--task-id', 'task-metric-bound', '--root-task-id', v1RootId,
     '--intent', '验证 TaskRun 继承指标版本'
   ]);

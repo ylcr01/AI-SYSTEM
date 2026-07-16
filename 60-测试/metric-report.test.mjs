@@ -113,6 +113,41 @@ function decide(stateRoot, registry, requestId, decision, scopeDecision, ruleId)
   assert.equal(result.status, 0, result.stderr);
 }
 
+function git(cwd, args) {
+  const result = spawnSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10000
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+
+function prepareDeliveryRepository(directory) {
+  const repository = path.join(directory, 'delivery-repository');
+  fs.mkdirSync(path.join(repository, '.ai'), { recursive: true });
+  fs.mkdirSync(path.join(repository, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(repository, 'scripts', 'check.mjs'), 'process.exit(0);\n');
+  fs.writeFileSync(path.join(repository, 'result.txt'), 'before\n');
+  fs.writeFileSync(path.join(repository, '.ai', 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    role: 'server',
+    checks: [{
+      name: 'delivery-check',
+      command: 'node',
+      args: ['scripts/check.mjs'],
+      profiles: ['full'],
+      sideEffect: 'none'
+    }]
+  }));
+  git(repository, ['init']);
+  git(repository, ['config', 'user.email', 'codex@example.invalid']);
+  git(repository, ['config', 'user.name', 'Codex Test']);
+  git(repository, ['add', '.']);
+  git(repository, ['commit', '-m', 'delivery fixture']);
+  return repository;
+}
+
 function completeAcceptedRoot(directory, stateRoot, registry, rootTaskId) {
   const criteriaHash = hash('metric report acceptance criteria');
   const baseline = run([
@@ -122,17 +157,11 @@ function completeAcceptedRoot(directory, stateRoot, registry, rootTaskId) {
     '--evidence-ref', 'user:metric-report-3600000ms-budget'
   ]);
   assert.equal(baseline.status, 0, baseline.stderr);
-  const risk = run([
-    'risk-record', '--state-root', stateRoot, '--root-task-id', rootTaskId,
-    '--risk-hash', hash('no known residual risk'), '--risk-status', 'none',
-    '--evidence-ref', 'checks:risk-cleared'
-  ]);
-  assert.equal(risk.status, 0, risk.stderr);
-  const riskEventId = JSON.parse(risk.stdout).rootTask.outcome.residualRisk.latest.eventId;
+  const repository = prepareDeliveryRepository(directory);
   const taskId = 'task-metric-report-success';
   const started = run([
     'start', '--state-root', stateRoot, '--scope-registry', registry,
-    '--cwd', SYSTEM_ROOT,
+    '--cwd', repository,
     '--task-id', taskId, '--root-task-id', rootTaskId,
     '--intent', '完成指标报告成功样本'
   ]);
@@ -143,7 +172,7 @@ function completeAcceptedRoot(directory, stateRoot, registry, rootTaskId) {
       goal: '完成成功样本',
       scope: ['临时测试状态'],
       behaviorChanges: [],
-      targetFiles: ['60-测试/metric-report.test.mjs']
+      targetFiles: ['result.txt']
     },
     signals: [],
     assumptions: [],
@@ -152,17 +181,55 @@ function completeAcceptedRoot(directory, stateRoot, registry, rootTaskId) {
   assert.equal(run([
     'gate', '--state-root', stateRoot, '--task-id', taskId, '--gate-file', gateFile
   ]).status, 0);
+  fs.writeFileSync(path.join(repository, 'result.txt'), 'after\n');
   const finished = run([
     'finish', '--state-root', stateRoot, '--task-id', taskId,
-    '--status', 'completed', '--execute-checks', '--check-profile', 'fast',
+    '--status', 'completed', '--execute-checks', '--check-profile', 'full',
     '--knowledge-decision', 'none'
   ]);
   assert.equal(finished.status, 0, finished.stderr);
+  const finishedTask = JSON.parse(finished.stdout).task;
+  assert.equal(finishedTask.execution.verificationSnapshot.changedFiles[0], 'result.txt');
+  git(repository, ['add', 'result.txt']);
+  git(repository, ['commit', '-m', 'checked delivery']);
+  const checkedCommit = git(repository, ['rev-parse', 'HEAD']);
+  fs.writeFileSync(path.join(repository, 'late.txt'), 'not checked\n');
+  git(repository, ['add', 'late.txt']);
+  git(repository, ['commit', '-m', 'unchecked delivery']);
+  const uncheckedCommit = git(repository, ['rev-parse', 'HEAD']);
+  const rejectedDelivery = run([
+    'deliver', '--state-root', stateRoot, '--task-id', taskId,
+    '--evidence-ref', 'commit:' + uncheckedCommit
+  ]);
+  assert.equal(rejectedDelivery.status, 1);
+  assert.match(rejectedDelivery.stderr, /commit tree 与内部检查快照不一致/);
+  const prematureRisk = run([
+    'risk-record', '--state-root', stateRoot, '--root-task-id', rootTaskId,
+    '--risk-hash', hash('no known residual risk'), '--risk-status', 'none',
+    '--evidence-ref', 'checks:risk-cleared'
+  ]);
+  assert.equal(prematureRisk.status, 1);
+  assert.match(prematureRisk.stderr, /必须在正式交付后记录/);
   const delivered = run([
     'deliver', '--state-root', stateRoot, '--task-id', taskId,
-    '--evidence-ref', 'commit:metric-report-success'
+    '--evidence-ref', 'commit:' + checkedCommit
   ]);
   assert.equal(delivered.status, 0, delivered.stderr);
+  const deliveredRoot = JSON.parse(delivered.stdout).rootTask;
+  assert.equal(deliveredRoot.outcome.latestDelivery.artifact.commitSha, checkedCommit);
+  assert.equal(
+    deliveredRoot.outcome.latestDelivery.artifact.verificationSnapshotHash,
+    finishedTask.execution.verificationSnapshot.snapshotHash
+  );
+  const risk = run([
+    'risk-record', '--state-root', stateRoot, '--root-task-id', rootTaskId,
+    '--risk-hash', hash('no known residual risk'), '--risk-status', 'none',
+    '--evidence-ref', 'checks:risk-cleared'
+  ]);
+  assert.equal(risk.status, 0, risk.stderr);
+  const latestRisk = JSON.parse(risk.stdout).rootTask.outcome.residualRisk.latest;
+  const riskEventId = latestRisk.eventId;
+  assert.equal(latestRisk.deliveryEventId, deliveredRoot.outcome.latestDelivery.eventId);
   const accepted = run([
     'accept', '--state-root', stateRoot, '--root-task-id', rootTaskId,
     '--decision', 'passed', '--evidence-ref', 'codex:user-accepted',

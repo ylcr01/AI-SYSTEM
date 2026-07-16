@@ -82,7 +82,7 @@ test('TaskRun appends lifecycle events and rebuilds a disposable current view', 
   const taskId = 'task-event-flow';
   const started = start(stateRoot, taskId);
   const viewPath = taskRunViewPath(stateRoot, taskId);
-  assert.equal(started.schemaVersion, 4);
+  assert.equal(started.schemaVersion, 5);
   assert.deepEqual(eventFiles(stateRoot, taskId), ['000001.json']);
 
   const damagedView = { ...started, schemaVersion: 1, status: 'completed' };
@@ -92,7 +92,7 @@ test('TaskRun appends lifecycle events and rebuilds a disposable current view', 
     '--gate-file', writeGate(stateRoot)
   ]);
   assert.equal(gate.status, 0, gate.stderr);
-  assert.equal(JSON.parse(gate.stdout).task.schemaVersion, 4);
+  assert.equal(JSON.parse(gate.stdout).task.schemaVersion, 5);
   assert.deepEqual(eventFiles(stateRoot, taskId), ['000001.json', '000002.json']);
 
   fs.rmSync(viewPath);

@@ -607,6 +607,9 @@ test('task lifecycle rejects forged external checks for a strong knowledge decis
 test('task lifecycle records internally executed check provenance', () => {
   const repositoryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-internal-checks-'));
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-internal-state-'));
+  runGitCommand(repositoryRoot, ['init']);
+  runGitCommand(repositoryRoot, ['config', 'user.email', 'codex@example.invalid']);
+  runGitCommand(repositoryRoot, ['config', 'user.name', 'Codex Test']);
   fs.mkdirSync(path.join(repositoryRoot, '.ai'));
   fs.mkdirSync(path.join(repositoryRoot, 'scripts'));
   fs.writeFileSync(path.join(repositoryRoot, 'scripts', 'check.mjs'), 'process.exit(0);\n');
@@ -621,6 +624,8 @@ test('task lifecycle records internally executed check provenance', () => {
       sideEffect: 'none'
     }]
   }));
+  runGitCommand(repositoryRoot, ['add', '.']);
+  runGitCommand(repositoryRoot, ['commit', '-m', 'test fixture']);
   const start = run('task-lifecycle.mjs', [
     'legacy-start', '--compatibility-reason', 'test',
     '--state-root',
@@ -653,6 +658,18 @@ test('task lifecycle records internally executed check provenance', () => {
   const task = JSON.parse(finish.stdout).task;
   assert.equal(task.execution.checkProvenance, 'internal-execution');
   assert.equal(task.execution.checkSummary.passed, 1);
+  assert.equal(task.execution.verificationSnapshot.source, 'internal-execution');
+  assert.equal(
+    task.execution.verificationSnapshot.gateDecisionContextHash,
+    task.decisionGate.decisionContextHash
+  );
+  assert.equal(
+    task.execution.verificationSnapshot.beforeChecksTree,
+    task.execution.verificationSnapshot.afterChecksTree
+  );
+  assert.ok(
+    Date.parse(task.finishedAt) >= Date.parse(task.execution.verificationSnapshot.verifiedAt)
+  );
 });
 
 test('task lifecycle requires an explicit profile and records failed check attempts', () => {
@@ -759,7 +776,7 @@ test('task lifecycle cannot complete with unavailable executed checks', () => {
     'none'
   ]);
   assert.equal(rejected.status, 1);
-  assert.match(rejected.stderr, /验证未通过/);
+  assert.match(rejected.stderr, /不能使用外部 checks-file/);
 
   const failed = run('task-lifecycle.mjs', [
     'finish',

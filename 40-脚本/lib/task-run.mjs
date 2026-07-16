@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildContext } from './context-builder.mjs';
@@ -260,6 +261,152 @@ function authorityGateInput(task, input) {
     },
     signals,
     questions
+  };
+}
+
+function runGitWithIndex(gitRoot, indexFile, args) {
+  const result = spawnSync('git', ['-C', gitRoot, ...args], {
+    encoding: 'buffer',
+    env: { ...process.env, GIT_INDEX_FILE: indexFile },
+    windowsHide: true,
+    timeout: 10000
+  });
+  if (result.error || result.status !== 0) {
+    const detail = result.stderr?.toString('utf8').trim()
+      || result.error?.message
+      || 'unknown';
+    throw new Error('Git 工作树快照失败: ' + detail);
+  }
+  return result.stdout;
+}
+
+function captureIndexTree(gitRoot, comparisonTree) {
+  const sourceIndex = runGit(gitRoot, ['rev-parse', '--git-path', 'index'], 10000);
+  const sourcePath = sourceIndex && path.isAbsolute(sourceIndex)
+    ? sourceIndex
+    : sourceIndex
+      ? path.resolve(gitRoot, sourceIndex)
+      : null;
+  const indexFile = path.join(os.tmpdir(), 'ai-rd-index-copy-' + crypto.randomUUID());
+  try {
+    if (!sourcePath || !fs.existsSync(sourcePath)) {
+      throw new Error('Git 索引快照失败，未找到当前索引');
+    }
+    fs.copyFileSync(sourcePath, indexFile);
+    const treeHash = runGitWithIndex(gitRoot, indexFile, ['write-tree'])
+      .toString('utf8').trim();
+    const changedFiles = runGitWithIndex(gitRoot, indexFile, [
+      'diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', '-z',
+      comparisonTree, treeHash
+    ]).toString('utf8').split('\0').filter(Boolean);
+    return { treeHash, changedFiles };
+  } finally {
+    fs.rmSync(indexFile, { force: true });
+    fs.rmSync(indexFile + '.lock', { force: true });
+  }
+}
+
+function captureRepositoryTree(
+  gitRoot,
+  baseCommit,
+  comparisonTree = baseCommit,
+  comparisonIndexTree = baseCommit
+) {
+  if (!gitRoot || !baseCommit) {
+    return null;
+  }
+  const indexFile = path.join(os.tmpdir(), 'ai-rd-index-' + crypto.randomUUID());
+  try {
+    runGitWithIndex(gitRoot, indexFile, ['read-tree', baseCommit]);
+    runGitWithIndex(gitRoot, indexFile, ['add', '-A', '--', '.']);
+    const treeHash = runGitWithIndex(gitRoot, indexFile, ['write-tree'])
+      .toString('utf8').trim();
+    const worktreeChangedFiles = runGitWithIndex(gitRoot, indexFile, [
+      'diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', '-z',
+      comparisonTree, treeHash
+    ]).toString('utf8').split('\0').filter(Boolean);
+    const index = captureIndexTree(gitRoot, comparisonIndexTree);
+    return {
+      baseCommit,
+      baselineTree: comparisonTree,
+      baselineIndexTree: comparisonIndexTree,
+      treeHash,
+      indexTreeHash: index.treeHash,
+      changedFiles: [...new Set([...worktreeChangedFiles, ...index.changedFiles])]
+    };
+  } finally {
+    fs.rmSync(indexFile, { force: true });
+    fs.rmSync(indexFile + '.lock', { force: true });
+  }
+}
+
+function captureWorktreeTree(task) {
+  const gitRoot = task.context?.context?.gitRoot;
+  const baseCommit = task.baseline?.git?.head;
+  const comparisonTree = task.baseline?.git?.worktreeTree ?? baseCommit;
+  const comparisonIndexTree = task.baseline?.git?.indexTree ?? baseCommit;
+  return captureRepositoryTree(gitRoot, baseCommit, comparisonTree, comparisonIndexTree);
+}
+
+function comparableGitPath(value) {
+  const normalized = value.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/$/, '');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function gateTargetPaths(task, gitRoot) {
+  return (task.decisionGate.context.targetFiles ?? []).map((target) => {
+    const absolute = path.isAbsolute(target)
+      ? path.resolve(target)
+      : path.resolve(gitRoot, target);
+    const relative = path.relative(gitRoot, absolute).replaceAll('\\', '/');
+    if (!relative || relative === '.' || relative.startsWith('../') || path.isAbsolute(relative)) {
+      throw new Error('gate targetFiles 必须位于当前 Git 根内并指向明确路径: ' + target);
+    }
+    return comparableGitPath(relative);
+  });
+}
+
+function assertChangedFilesAllowed(task, snapshot) {
+  if (!snapshot) {
+    return;
+  }
+  const targets = gateTargetPaths(task, task.context.context.gitRoot);
+  const unexpected = snapshot.changedFiles.filter((filePath) => {
+    const normalized = comparableGitPath(filePath);
+    return !targets.some((target) => normalized === target || normalized.startsWith(target + '/'));
+  });
+  if (unexpected.length > 0) {
+    throw new Error('实际修改超出 gate targetFiles: ' + unexpected.join(', '));
+  }
+}
+
+function verificationSnapshot(task, before, after, checks, profile) {
+  if (!before || !after) {
+    return null;
+  }
+  if (before.treeHash !== after.treeHash || before.indexTreeHash !== after.indexTreeHash) {
+    throw new Error('最终检查改变了被验证的 Git tree 或索引，必须重新评估门禁并重新检查');
+  }
+  const value = {
+    schemaVersion: 1,
+    source: 'internal-execution',
+    baseCommit: before.baseCommit,
+    baselineTree: before.baselineTree,
+    gateDecisionContextHash: task.decisionGate.decisionContextHash,
+    beforeChecksTree: before.treeHash,
+    afterChecksTree: after.treeHash,
+    beforeChecksIndexTree: before.indexTreeHash,
+    afterChecksIndexTree: after.indexTreeHash,
+    treeHash: after.treeHash,
+    changedFiles: before.changedFiles,
+    checkProfile: profile,
+    checkSummaryHash: crypto.createHash('sha256')
+      .update(JSON.stringify(checksForStorage(checks))).digest('hex'),
+    verifiedAt: new Date().toISOString()
+  };
+  return {
+    ...value,
+    snapshotHash: crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')
   };
 }
 
@@ -649,6 +796,13 @@ export function startTask(options = {}) {
     authorityChange: options.authorityChange
   });
   const git = captureGit(context.context.gitRoot);
+  if (legacyCompatibility === null
+    && (git.confidence !== 'actual' || !git.head || git.dirty !== false)) {
+    throw new Error('正式 V1.0 TaskRun 必须在干净且可验证的 Git 工作树中启动');
+  }
+  const initialTree = captureRepositoryTree(git.root, git.head);
+  git.worktreeTree = initialTree?.treeHash ?? null;
+  git.indexTree = initialTree?.indexTreeHash ?? null;
   const taskType = options.taskType ?? derivedTaskType(context);
   const instructionFiles = [
     ...context.filesToRead,
@@ -663,7 +817,7 @@ export function startTask(options = {}) {
     rootTask = createRootTask({ stateRoot, summary: options.intent ?? '' }).rootTask;
   }
   const task = {
-    schemaVersion: 4,
+    schemaVersion: 5,
     taskId,
     rootTaskId: rootTask.rootTaskId,
     contractBinding: {
@@ -700,7 +854,8 @@ export function startTask(options = {}) {
       changedFiles: [],
       checks: null,
       checkProvenance: 'none',
-      checkSummary: checkSummary(null)
+      checkSummary: checkSummary(null),
+      verificationSnapshot: null
     },
     observability: {
       turnId: null,
@@ -826,8 +981,14 @@ function finishTaskLocked(options = {}) {
   }
   assertDecisionGateAllowsCompletion(task, status);
   assertAuthorityBaselineCompletion(task, status);
+  if (status === 'completed' && options.checksFile) {
+    throw new Error('completed TaskRun 不能使用外部 checks-file，必须由生命周期内部执行检查');
+  }
 
-  const finishedAt = new Date().toISOString();
+  const beforeChecks = status === 'completed' ? captureWorktreeTree(task) : null;
+  if (status === 'completed') {
+    assertChangedFilesAllowed(task, beforeChecks);
+  }
   let checkExecution;
   try {
     checkExecution = readChecks(options, task);
@@ -863,6 +1024,15 @@ function finishTaskLocked(options = {}) {
     throw new Error('验证未通过: ' + (failure.name ?? 'unknown')
       + ' (' + failure.kind + ')；失败记录: ' + reportPath);
   }
+  const afterChecks = status === 'completed' && checkProvenance === 'internal-execution'
+    ? captureWorktreeTree(task)
+    : null;
+  const verifiedSnapshot = status === 'completed'
+    && checkProvenance === 'internal-execution'
+    && checks?.ok === true
+    ? verificationSnapshot(task, beforeChecks, afterChecks, checks, checks.profile)
+    : null;
+  const finishedAt = new Date().toISOString();
   const observability = readObservability(stateRoot, options.turnId);
   const observedDuration = observability?.available ? observability.task.timing?.taskWallMs ?? null : null;
   const lifecycleDuration = Math.max(0, Date.parse(finishedAt) - Date.parse(task.startedAt));
@@ -873,7 +1043,7 @@ function finishTaskLocked(options = {}) {
     ? measurement(lifecycleDuration, 'derived')
     : measurement(observedDuration, 'actual');
   const finalGit = captureGit(task.context.context.gitRoot);
-  const changedFiles = changedPaths(finalGit.status);
+  const changedFiles = beforeChecks?.changedFiles ?? changedPaths(finalGit.status);
   const firstPass = measurement(options.firstPass ?? null, options.firstPass === null || options.firstPass === undefined ? 'unavailable' : 'reported');
   const reworkCount = measurement(options.reworkCount ?? null, options.reworkCount === null || options.reworkCount === undefined ? 'unavailable' : 'reported');
   const userCorrections = measurement(options.userCorrections ?? null, options.userCorrections === null || options.userCorrections === undefined ? 'unavailable' : 'reported');
@@ -924,13 +1094,15 @@ function finishTaskLocked(options = {}) {
   const appended = appendOutcome(outcomesPath, outcome);
 
   task.status = status;
+  task.schemaVersion = Math.max(Number(task.schemaVersion ?? 0), 5);
   task.finishedAt = finishedAt;
   task.execution = {
     finalGit,
     changedFiles,
     checks: checksForStorage(checks),
     checkProvenance,
-    checkSummary: checksSummary
+    checkSummary: checksSummary,
+    verificationSnapshot: verifiedSnapshot
   };
   task.observability = {
     turnId: options.turnId ?? null,

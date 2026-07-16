@@ -1,13 +1,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SYSTEM_ROOT } from '../40-脚本/lib/registry.mjs';
 import {
+  acquireTaskRunLock,
   appendTaskRunEvent,
+  releaseTaskRunLock,
   taskRunEventDirectory,
+  taskRunLockPath,
   taskRunViewPath
 } from '../40-脚本/lib/task-run-store.mjs';
 
@@ -21,6 +24,28 @@ function run(args) {
     windowsHide: true,
     timeout: 10000
   });
+}
+
+function runAsync(args) {
+  const child = spawn(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task-lifecycle.mjs'),
+    ...args
+  ], {
+    cwd: SYSTEM_ROOT,
+    windowsHide: true
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  return {
+    child,
+    result: new Promise((resolve) => {
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    })
+  };
 }
 
 function writeGate(stateRoot) {
@@ -135,4 +160,65 @@ test('legacy TaskRun migrates on first write and schema versions only move forwa
   const shown = run(['show', '--state-root', stateRoot, '--task-id', taskId]);
   assert.equal(shown.status, 0, shown.stderr);
   assert.equal(JSON.parse(shown.stdout).task.schemaVersion, 3);
+});
+
+test('concurrent finish calls serialize to one terminal event and one outcome', async () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-task-finish-lock-'));
+  const taskId = 'task-concurrent-finish';
+  start(stateRoot, taskId);
+  const gated = run([
+    'gate', '--state-root', stateRoot, '--task-id', taskId,
+    '--gate-file', writeGate(stateRoot)
+  ]);
+  assert.equal(gated.status, 0, gated.stderr);
+
+  const heldLock = acquireTaskRunLock({ stateRoot, taskId, timeoutMs: 1000 });
+  const args = [
+    'finish', '--state-root', stateRoot, '--task-id', taskId,
+    '--status', 'completed', '--knowledge-decision', 'none'
+  ];
+  const first = runAsync(args);
+  const second = runAsync(args);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(first.child.exitCode, null);
+  assert.equal(second.child.exitCode, null);
+  releaseTaskRunLock(heldLock);
+
+  const results = await Promise.all([first.result, second.result]);
+  results.forEach((result) => assert.equal(result.status, 0, result.stderr));
+  assert.deepEqual(results.map((result) => JSON.parse(result.stdout).idempotent).sort(), [false, true]);
+  const terminalEvents = eventFiles(stateRoot, taskId).map((fileName) => (
+    JSON.parse(fs.readFileSync(path.join(taskRunEventDirectory(stateRoot, taskId), fileName), 'utf8'))
+  )).filter((event) => event.eventType === 'task.finished');
+  assert.equal(terminalEvents.length, 1);
+  const outcomes = fs.readFileSync(path.join(stateRoot, 'outcomes.jsonl'), 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean);
+  assert.equal(outcomes.length, 1);
+  const rootTaskId = JSON.parse(results[0].stdout).task.rootTaskId;
+  const root = run(['root-show', '--state-root', stateRoot, '--root-task-id', rootTaskId]);
+  assert.equal(root.status, 0, root.stderr);
+  assert.equal(JSON.parse(root.stdout).rootTask.outcome.taskRuns.results.length, 1);
+});
+
+test('finish lock recovers only after its recorded process has exited', async () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-task-stale-lock-'));
+  const taskId = 'task-stale-finish-lock';
+  const owner = spawn(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });
+  const ownerPid = owner.pid;
+  await new Promise((resolve) => owner.on('close', resolve));
+  const filePath = taskRunLockPath(stateRoot, taskId);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify({
+    schemaVersion: 1,
+    taskId,
+    pid: ownerPid,
+    token: 'abandoned-lock',
+    acquiredAt: new Date().toISOString()
+  }) + '\n');
+
+  const recovered = acquireTaskRunLock({ stateRoot, taskId, timeoutMs: 1000 });
+  assert.notEqual(recovered.token, 'abandoned-lock');
+  assert.equal(releaseTaskRunLock(recovered).released, true);
+  assert.equal(fs.existsSync(filePath), false);
 });

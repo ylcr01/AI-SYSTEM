@@ -21,8 +21,10 @@ import {
   removeNewRootTask
 } from './root-task.mjs';
 import {
+  acquireTaskRunLock,
   appendTaskRunEvent,
   readTaskRun,
+  releaseTaskRunLock,
   removeNewTaskRun,
   taskRunEventDirectory,
   taskRunViewPath
@@ -762,7 +764,7 @@ export function confirmTask(options = {}) {
   return { task, filePath, stateRoot };
 }
 
-export function finishTask(options = {}) {
+function finishTaskLocked(options = {}) {
   if (!options.taskId) {
     throw new Error('缺少 taskId');
   }
@@ -938,6 +940,23 @@ export function finishTask(options = {}) {
     rootOutcomeRecorded: rootOutcome ? !rootOutcome.idempotent : false,
     idempotent: false
   };
+}
+
+export function finishTask(options = {}) {
+  if (!options.taskId) {
+    throw new Error('缺少 taskId');
+  }
+  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
+  const lock = acquireTaskRunLock({
+    stateRoot,
+    taskId: options.taskId,
+    timeoutMs: options.finishLockTimeoutMs
+  });
+  try {
+    return finishTaskLocked({ ...options, stateRoot });
+  } finally {
+    releaseTaskRunLock(lock);
+  }
 }
 
 export function showTask(options = {}) {

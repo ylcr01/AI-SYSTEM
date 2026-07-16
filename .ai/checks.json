@@ -104,6 +104,24 @@
       ]
     },
     {
+      "name": "task-run-store-tests",
+      "command": "node",
+      "args": [
+        "--test",
+        "60-测试/task-run-store.test.mjs"
+      ],
+      "profiles": [
+        "standard"
+      ],
+      "sideEffect": "none",
+      "required": false,
+      "impacts": [
+        "40-脚本/lib/task-run-store.mjs",
+        "40-脚本/lib/task-run.mjs",
+        "60-测试/task-run-store.test.mjs"
+      ]
+    },
+    {
       "name": "system-full-tests",
       "command": "node",
       "args": [

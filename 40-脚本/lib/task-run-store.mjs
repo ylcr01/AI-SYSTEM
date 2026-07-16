@@ -14,6 +14,9 @@ const EVENT_TYPES = new Set([
 const INITIAL_EVENT_TYPES = new Set(['task.created', 'task.imported']);
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
 const MINIMUM_CREATED_SCHEMA_VERSION = 4;
+const DEFAULT_LOCK_TIMEOUT_MS = 60000;
+const LOCK_POLL_INTERVAL_MS = 25;
+const LOCK_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 function resolveStateRoot(value) {
   return path.resolve(value);
@@ -32,6 +35,114 @@ export function taskRunViewPath(stateRoot, taskId) {
 
 export function taskRunEventDirectory(stateRoot, taskId) {
   return path.join(resolveStateRoot(stateRoot), 'task-run-events', assertTaskId(taskId));
+}
+
+export function taskRunLockPath(stateRoot, taskId) {
+  return path.join(resolveStateRoot(stateRoot), 'task-run-locks', assertTaskId(taskId) + '.lock');
+}
+
+function waitForLock() {
+  Atomics.wait(LOCK_WAIT_BUFFER, 0, 0, LOCK_POLL_INTERVAL_MS);
+}
+
+function readLock(filePath) {
+  try {
+    const lock = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (lock?.schemaVersion !== 1
+      || !Number.isInteger(lock.pid)
+      || lock.pid < 1
+      || typeof lock.token !== 'string'
+      || lock.token.length < 1
+      || !Number.isFinite(Date.parse(lock.acquiredAt))) {
+      return null;
+    }
+    return lock;
+  } catch {
+    return null;
+  }
+}
+
+function processIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ESRCH') {
+      return false;
+    }
+    return true;
+  }
+}
+
+function removeAbandonedLock(filePath, observed) {
+  if (!observed || processIsAlive(observed.pid)) {
+    return false;
+  }
+  const current = readLock(filePath);
+  if (!current || current.token !== observed.token) {
+    return false;
+  }
+  try {
+    fs.rmSync(filePath);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return true;
+    }
+    return false;
+  }
+}
+
+export function acquireTaskRunLock(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const taskId = assertTaskId(options.taskId);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > DEFAULT_LOCK_TIMEOUT_MS) {
+    throw new Error('TaskRun 锁等待时间必须在 0 到 60000 毫秒之间');
+  }
+  const filePath = taskRunLockPath(stateRoot, taskId);
+  const token = crypto.randomUUID();
+  const deadline = Date.now() + timeoutMs;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  while (true) {
+    try {
+      fs.writeFileSync(filePath, JSON.stringify({
+        schemaVersion: 1,
+        taskId,
+        pid: process.pid,
+        token,
+        acquiredAt: new Date().toISOString()
+      }) + '\n', { encoding: 'utf8', flag: 'wx' });
+      return { stateRoot, taskId, filePath, token };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        throw error;
+      }
+    }
+    const observed = readLock(filePath);
+    if (removeAbandonedLock(filePath, observed)) {
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error('TaskRun 正在由另一个进程收尾，等待锁超时: ' + taskId);
+    }
+    waitForLock();
+  }
+}
+
+export function releaseTaskRunLock(lock) {
+  if (!lock?.filePath || !lock.token) {
+    throw new Error('TaskRun 锁句柄无效');
+  }
+  const current = readLock(lock.filePath);
+  if (!current) {
+    return { released: false, reason: 'missing' };
+  }
+  if (current.token !== lock.token) {
+    return { released: false, reason: 'owner-changed' };
+  }
+  fs.rmSync(lock.filePath);
+  return { released: true, reason: null };
 }
 
 function eventHash(event) {

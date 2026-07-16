@@ -103,6 +103,14 @@ function changedPaths(status) {
   return [...new Set(results)];
 }
 
+export function authorityBaselineChanged(options = {}) {
+  const contentChanged = Boolean(options.baselineSha256)
+    && options.currentSha256 !== options.baselineSha256;
+  const gitChanged = changedPaths(options.status ?? [])
+    .some((filePath) => isAuthorityBaselinePath(filePath, options.gitRoot));
+  return contentChanged || gitChanged;
+}
+
 function captureGit(gitRoot) {
   if (!gitRoot) {
     return {
@@ -189,9 +197,12 @@ function assertAuthorityBaselineCompletion(task, status) {
   const baselineSha256 = task.baseline?.authority?.sha256
     ?? task.context?.authorityBaseline?.sha256
     ?? null;
-  const changed = baselineSha256
-    ? authorityBaselineSnapshot().sha256 !== baselineSha256
-    : changedPaths(git.status).some((filePath) => isAuthorityBaselinePath(filePath, gitRoot));
+  const changed = authorityBaselineChanged({
+    baselineSha256,
+    currentSha256: baselineSha256 ? authorityBaselineSnapshot().sha256 : null,
+    status: git.status,
+    gitRoot
+  });
   if (!changed) {
     return;
   }

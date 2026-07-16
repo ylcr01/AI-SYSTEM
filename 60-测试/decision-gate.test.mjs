@@ -10,6 +10,7 @@ import {
   resolveDecisionGate
 } from '../40-脚本/lib/decision-gate.mjs';
 import { SYSTEM_ROOT } from '../40-脚本/lib/registry.mjs';
+import { authorityBaselineChanged } from '../40-脚本/lib/task-run.mjs';
 
 function run(args) {
   return spawnSync(process.execPath, [
@@ -21,6 +22,16 @@ function run(args) {
     windowsHide: true,
     timeout: 10000
   });
+}
+
+function runGit(cwd, args) {
+  const result = spawnSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10000
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
 }
 
 function gateInput(overrides = {}) {
@@ -283,6 +294,37 @@ test('task completion detects authority baseline hash drift from task start', ()
   ]);
   assert.equal(finished.status, 1);
   assert.match(finished.stderr, /普通任务不能修改 V1.0 权威基线/);
+});
+
+test('task completion detects a staged authority change after the worktree content is restored', () => {
+  const repository = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-authority-index-'));
+  const filePath = path.join(repository, ...AUTHORITY_BASELINE_PATH.split('/'));
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  runGit(repository, ['init']);
+  fs.writeFileSync(filePath, 'baseline\n');
+  runGit(repository, ['add', AUTHORITY_BASELINE_PATH]);
+  runGit(repository, [
+    '-c', 'user.name=AI RD Test',
+    '-c', 'user.email=ai-rd-test@example.invalid',
+    'commit', '-m', 'baseline'
+  ]);
+  fs.writeFileSync(filePath, 'unauthorized amendment\n');
+  runGit(repository, ['add', AUTHORITY_BASELINE_PATH]);
+  fs.writeFileSync(filePath, 'baseline\n');
+  const status = runGit(repository, ['status', '--porcelain=v1', '-z'])
+    .split('\0')
+    .filter(Boolean);
+
+  assert.equal(fs.readFileSync(filePath, 'utf8'), 'baseline\n');
+  assert.equal(runGit(repository, ['show', ':' + AUTHORITY_BASELINE_PATH]), 'unauthorized amendment\n');
+  assert.equal(status.length, 1);
+  assert.match(status[0], /^MM /);
+  assert.equal(authorityBaselineChanged({
+    baselineSha256: 'same',
+    currentSha256: 'same',
+    status,
+    gitRoot: SYSTEM_ROOT
+  }), true);
 });
 
 test('task lifecycle requires a gate and invalidates approval after context changes', () => {

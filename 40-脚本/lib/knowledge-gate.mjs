@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadRegistry } from './registry.mjs';
+import { readTaskRun } from './task-run-store.mjs';
 
 const STRONG_DECISIONS = new Set(['candidate', 'validated', 'promoted']);
 const PRIOR_DECISIONS = new Set(['candidate', 'validated', 'promoted']);
@@ -135,11 +136,7 @@ function assertPriorEvidence({ task, scope, stateRoot, evidence, registry }) {
     throw new Error('validated/promoted 至少需要一个先前 TaskRun；连同当前任务共至少两个 taskId');
   }
   for (const taskId of taskIds) {
-    const prior = readStateJson(
-      stateRoot,
-      ['task-runs', taskId + '.json'],
-      'TaskRun 证据 ' + taskId
-    );
+    const prior = readTaskRun({ stateRoot, taskId }).task;
     if (prior.taskId !== taskId || prior.status !== 'completed') {
       throw new Error('TaskRun 证据身份不一致或未完成: ' + taskId);
     }

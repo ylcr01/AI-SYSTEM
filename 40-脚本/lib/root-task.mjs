@@ -7,6 +7,7 @@ import {
 } from './authority-baseline.mjs';
 import { assertTaskId } from './knowledge-gate.mjs';
 import { SYSTEM_ROOT } from './registry.mjs';
+import { readTaskRun } from './task-run-store.mjs';
 
 export const LEGACY_CONTRACT_VERSION = 'legacy/unavailable';
 
@@ -225,11 +226,12 @@ export function linkTaskRun(options = {}) {
   if (current.rootTask.taskRunIds.includes(taskId)) {
     return { ...current, idempotent: true };
   }
-  const taskPath = path.join(stateRoot, 'task-runs', taskId + '.json');
-  if (!fs.existsSync(taskPath) || !fs.statSync(taskPath).isFile()) {
-    throw new Error('RootTask 不能关联不存在的 TaskRun: ' + taskId);
+  let task;
+  try {
+    task = readTaskRun({ stateRoot, taskId }).task;
+  } catch {
+    throw new Error('RootTask 不能关联不存在或无效的 TaskRun: ' + taskId);
   }
-  const task = JSON.parse(fs.readFileSync(taskPath, 'utf8'));
   if (task.taskId !== taskId || task.rootTaskId !== rootTaskId) {
     throw new Error('RootTask 与 TaskRun 关联身份不一致');
   }

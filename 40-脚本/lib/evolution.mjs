@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { aggregateRecords, groupByCohort, readOutcomeRecords } from './evaluation.mjs';
 import { assertEvolutionTargetsAllowed } from './authority-baseline.mjs';
 import { findGitRoot, runGit, SYSTEM_ROOT } from './registry.mjs';
+import { readTaskRun } from './task-run-store.mjs';
 
 const TARGET_TYPES = new Set(['workflow', 'skill', 'policy', 'check', 'knowledge', 'template']);
 const SCOPES = new Set(['project', 'template', 'system']);
@@ -160,7 +161,7 @@ function requiredEvidence(scope) {
 function loadEvidence(stateRoot, taskIds) {
   return taskIds.map((taskId) => {
     const filePath = path.join(stateRoot, 'task-runs', taskId + '.json');
-    const task = readJson(filePath);
+    const task = readTaskRun({ stateRoot, taskId }).task;
     if (task.taskId !== taskId) {
       throw new Error('TaskRun 身份不一致: ' + taskId);
     }

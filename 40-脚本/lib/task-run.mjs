@@ -14,6 +14,12 @@ import { assertKnowledgeDecisionGate, assertTaskId } from './knowledge-gate.mjs'
 import { appendOutcome, createOutcomeRecord } from './outcome.mjs';
 import { runGit, SYSTEM_ROOT } from './registry.mjs';
 import { linkTaskRun, readRootTask } from './root-task.mjs';
+import {
+  appendTaskRunEvent,
+  readTaskRun,
+  removeNewTaskRun,
+  taskRunViewPath
+} from './task-run-store.mjs';
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
 
@@ -292,19 +298,23 @@ function assertAuthorityBaselineCompletion(task, status) {
 }
 
 function taskPath(stateRoot, taskId) {
-  return path.join(stateRoot, 'task-runs', assertTaskId(taskId) + '.json');
+  return taskRunViewPath(stateRoot, taskId);
 }
 
-function writeTask(filePath, task) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(task, null, 2) + '\n', 'utf8');
+function taskLocation(filePath) {
+  return {
+    stateRoot: path.dirname(path.dirname(filePath)),
+    taskId: path.basename(filePath, '.json')
+  };
+}
+
+function writeTask(filePath, task, eventType) {
+  const location = taskLocation(filePath);
+  return appendTaskRunEvent({ ...location, task, eventType });
 }
 
 function readTask(filePath) {
-  if (!fs.existsSync(filePath)) {
-    throw new Error('未找到 TaskRun: ' + filePath);
-  }
-  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  return readTaskRun(taskLocation(filePath)).task;
 }
 
 function assertTaskIsMutable(task) {
@@ -458,7 +468,7 @@ export function linkTaskObservability(options = {}) {
           scope: sharedTurn ? 'shared-turn' : 'turn-reference'
         });
       }
-      writeTask(filePath, task);
+      writeTask(filePath, task, 'observability.linked');
       linked.push({ taskId, scope: sharedTurn ? 'shared-turn' : 'turn-reference' });
     } catch (error) {
       skipped.push({ taskId, reason: error.message });
@@ -677,12 +687,12 @@ export function startTask(options = {}) {
       confidence: 'actual'
     }] : []
   };
-  writeTask(filePath, task);
+  writeTask(filePath, task, 'task.created');
   if (rootTask) {
     try {
       linkTaskRun({ stateRoot, rootTaskId: rootTask.rootTaskId, taskId });
     } catch (error) {
-      fs.rmSync(filePath, { force: true });
+      removeNewTaskRun({ stateRoot, taskId });
       throw error;
     }
   }
@@ -704,7 +714,7 @@ export function gateTask(options = {}) {
   }
   task.schemaVersion = Math.max(Number(task.schemaVersion ?? 0), 3);
   task.decisionGate = decisionGate;
-  writeTask(filePath, task);
+  writeTask(filePath, task, 'decision-gate.evaluated');
   return { task, filePath, stateRoot };
 }
 
@@ -721,7 +731,7 @@ export function confirmTask(options = {}) {
     decisionContextHash: options.decisionContextHash,
     note: options.note
   });
-  writeTask(filePath, task);
+  writeTask(filePath, task, 'decision-gate.resolved');
   return { task, filePath, stateRoot };
 }
 
@@ -880,7 +890,7 @@ export function finishTask(options = {}) {
   if (observability?.available) {
     task.evidence.push({ type: 'observability', taskId: options.turnId, confidence: 'actual' });
   }
-  writeTask(filePath, task);
+  writeTask(filePath, task, 'task.finished');
   return { task, filePath, stateRoot, outcomeAppended: appended.appended, idempotent: false };
 }
 

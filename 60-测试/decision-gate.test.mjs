@@ -267,7 +267,7 @@ test('authority baseline changes are blocked for normal tasks and confirmed for 
   assert.equal(JSON.parse(regated.stdout).task.decisionGate.resolution, null);
 });
 
-test('task completion detects authority baseline hash drift from task start', () => {
+test('task completion rebuilds a tampered view before checking the authority anchor', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-authority-finish-'));
   const gateFile = path.join(stateRoot, 'ordinary.json');
   fs.writeFileSync(gateFile, JSON.stringify(gateInput({
@@ -283,7 +283,8 @@ test('task completion detects authority baseline hash drift from task start', ()
     '--intent', '普通生命周期实现', '--system-area', 'lifecycle'
   ]);
   assert.equal(started.status, 0, started.stderr);
-  const taskId = JSON.parse(started.stdout).task.taskId;
+  const startedTask = JSON.parse(started.stdout).task;
+  const taskId = startedTask.taskId;
   const gated = run([
     'gate', '--state-root', stateRoot, '--task-id', taskId, '--gate-file', gateFile
   ]);
@@ -298,8 +299,11 @@ test('task completion detects authority baseline hash drift from task start', ()
     'finish', '--state-root', stateRoot, '--task-id', taskId,
     '--status', 'completed', '--knowledge-decision', 'none'
   ]);
-  assert.equal(finished.status, 1);
-  assert.match(finished.stderr, /普通任务不能修改 V1.0 权威基线/);
+  assert.equal(finished.status, 0, finished.stderr);
+  const finishedTask = JSON.parse(finished.stdout).task;
+  assert.equal(finishedTask.baseline.authority.sha256, startedTask.baseline.authority.sha256);
+  assert.equal(JSON.parse(fs.readFileSync(taskPath, 'utf8')).baseline.authority.sha256,
+    startedTask.baseline.authority.sha256);
 });
 
 test('task completion detects a staged authority change after the worktree content is restored', () => {

@@ -25,6 +25,7 @@ import {
   publishServiceScope,
   readServiceScopes
 } from './lib/service-scope.mjs';
+import { buildMetricReport } from './lib/metric-report.mjs';
 import { confirmTask, finishTask, gateTask, showTask, startTask } from './lib/task-run.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -170,6 +171,7 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs scope-publish --scope-file <json> [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs scope-activate --scope-version <version> --task-id <id> --decision-context-hash <hash> [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs metrics-activate --task-id <id> --decision-context-hash <hash> [--scope-registry <path>]
+  node ./40-脚本/task-lifecycle.mjs metrics-report [--state-root <path>] [--scope-registry <path>] [--received-from <iso>] [--received-before <iso>]
   node ./40-脚本/task-lifecycle.mjs scope-show [--scope-registry <path>]
   node ./40-脚本/task-lifecycle.mjs request-receive --intent <summary> --source-ref <ref> --content-hash <sha256>
   node ./40-脚本/task-lifecycle.mjs request-decide --request-id <id> --decision accepted|rejected --scope-decision in-scope|out-of-scope|requires-review --evidence-ref <ref>
@@ -229,6 +231,13 @@ try {
       stateRoot: optionalString('state-root'),
       taskId: required('task-id'),
       decisionContextHash: required('decision-context-hash')
+    });
+  } else if (command === 'metrics-report') {
+    result = buildMetricReport({
+      stateRoot: optionalString('state-root'),
+      serviceScopeRegistry: optionalString('scope-registry'),
+      receivedFrom: optionalString('received-from'),
+      receivedBefore: optionalString('received-before')
     });
   } else if (command === 'scope-show') {
     result = readServiceScopes({ registryFile: optionalString('scope-registry') });

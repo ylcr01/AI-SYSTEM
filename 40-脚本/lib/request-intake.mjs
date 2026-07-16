@@ -5,6 +5,7 @@ import {
   LEGACY_CONTRACT_VERSION,
   assertRootTaskId,
   createRootTask,
+  readRootTask,
   removeNewRootTask
 } from './root-task.mjs';
 import { SYSTEM_ROOT } from './registry.mjs';
@@ -334,8 +335,8 @@ export function decideRequest(options = {}) {
     scopeRuleId: options.scopeRuleId ?? null,
     evidenceReference: options.evidenceReference
   });
-  if (data.decision === 'accepted' && data.scopeDecision === 'out-of-scope') {
-    throw new Error('范围外请求不能记录为 accepted');
+  if (data.decision === 'accepted' && data.scopeDecision !== 'in-scope') {
+    throw new Error('正式接受的请求必须明确判定为 in-scope');
   }
   validateScopeDecision(request, { ...options, ...data });
   if (request.decision) {
@@ -360,4 +361,46 @@ export function decideRequest(options = {}) {
   );
   writeRecord(current.filePath, { schemaVersion: 1, events: [...record.events, event] });
   return { ...readRequest(options), idempotent: false };
+}
+
+export function assertExecutableV1Root(options = {}) {
+  const current = readRootTask(options);
+  const rootTask = current.rootTask;
+  if (rootTask.versions.metricContractVersion !== 'V1.0'
+    || rootTask.versions.statisticalDefinitionVersion !== 'V1.0') {
+    throw new Error('start 只允许启动正式 V1.0 RootTask；历史任务使用 legacy-start');
+  }
+  const requestId = rootTask.sourceReference.startsWith('request:')
+    ? rootTask.sourceReference.slice('request:'.length)
+    : null;
+  if (!REQUEST_ID_PATTERN.test(requestId ?? '')) {
+    throw new Error('V1.0 RootTask 未绑定有效的请求入池记录');
+  }
+  const request = readRequest({ stateRoot: options.stateRoot, requestId }).request;
+  if (request.deduplication.status !== 'unique'
+    || request.rootTaskId !== rootTask.rootTaskId
+    || request.contentHash !== rootTask.contentHash
+    || request.serviceScopeVersion !== rootTask.versions.serviceScopeVersion) {
+    throw new Error('V1.0 请求与 RootTask 的身份或版本绑定不一致');
+  }
+  if (request.decision?.decision !== 'accepted'
+    || request.decision.scopeDecision !== 'in-scope') {
+    throw new Error('V1.0 TaskRun 启动前请求必须已 accepted 且明确 in-scope');
+  }
+  validateScopeDecision(request, {
+    serviceScopeRegistry: options.serviceScopeRegistry,
+    scopeDecision: request.decision.scopeDecision,
+    scopeRuleId: request.decision.scopeRuleId
+  });
+  const baseline = rootTask.executionBaseline;
+  if (!baseline || baseline.scope.status !== 'active') {
+    throw new Error('V1.0 TaskRun 启动前必须冻结有效的可执行基线和首次时间预算');
+  }
+  if (Date.parse(request.decision.decidedAt) > Date.parse(rootTask.executableBaselineAt)) {
+    throw new Error('V1.0 可执行基线不能早于请求接受和范围决策');
+  }
+  if (rootTask.outcome.exclusion || rootTask.outcome.state === 'accepted') {
+    throw new Error('已排除或已验收的 RootTask 不能再启动普通 TaskRun');
+  }
+  return { ...current, request };
 }

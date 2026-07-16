@@ -609,6 +609,12 @@ export function freezeExecutableBaseline(options = {}) {
     }
     return { ...current, idempotent: true };
   }
+  if (data.budgetSource === 'cohort-baseline') {
+    throw new Error('当前尚无受控 cohort 基线注册表，不能使用 cohort-baseline');
+  }
+  if (!data.evidenceReference.startsWith('user:')) {
+    throw new Error('user-agreed 时间预算必须引用明确的 user: 确认证据');
+  }
   const linkedResultKnown = current.rootTask.taskRunIds.some((taskId) => {
     const task = readTaskRun({ stateRoot, taskId }).task;
     return TERMINAL_STATUSES.has(task.status) || Boolean(task.finishedAt);

@@ -66,7 +66,7 @@ function writeGate(stateRoot) {
 
 function start(stateRoot, taskId) {
   const result = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
     '--task-id', taskId, '--intent', '验证 TaskRun 追加事件', '--task-type', 'system'
   ]);
   assert.equal(result.status, 0, result.stderr);

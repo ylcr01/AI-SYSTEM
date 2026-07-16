@@ -13,6 +13,7 @@ import {
 import { assertKnowledgeDecisionGate, assertTaskId } from './knowledge-gate.mjs';
 import { appendOutcome, createOutcomeRecord } from './outcome.mjs';
 import { runGit, SYSTEM_ROOT } from './registry.mjs';
+import { assertExecutableV1Root } from './request-intake.mjs';
 import {
   createRootTask,
   linkTaskRun,
@@ -31,6 +32,12 @@ import {
 } from './task-run-store.mjs';
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
+const LEGACY_COMPATIBILITY_REASONS = new Set([
+  'bootstrap',
+  'historical-import',
+  'state-repair',
+  'test'
+]);
 
 export function measurement(value = null, confidence = 'unavailable') {
   return {
@@ -603,6 +610,35 @@ export function checkSummary(checks) {
 
 export function startTask(options = {}) {
   const cwd = path.resolve(options.cwd ?? process.cwd());
+  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
+  const taskId = options.taskId ?? 'task-' + new Date().toISOString().replace(/[-:.TZ]/g, '')
+    + '-' + crypto.randomUUID().slice(0, 8);
+  const filePath = taskPath(stateRoot, taskId);
+  if (fs.existsSync(filePath) || fs.existsSync(taskRunEventDirectory(stateRoot, taskId))) {
+    throw new Error('TaskRun 已存在: ' + taskId);
+  }
+  const legacyCompatibility = options.compatibilityReason ?? null;
+  if (legacyCompatibility !== null
+    && !LEGACY_COMPATIBILITY_REASONS.has(legacyCompatibility)) {
+    throw new Error('legacy-start compatibility-reason 无效');
+  }
+  if (legacyCompatibility === null && !options.rootTaskId) {
+    throw new Error('start 必须显式传入已完成请求决策和基线冻结的 --root-task-id');
+  }
+  let rootTask = null;
+  if (legacyCompatibility === null) {
+    rootTask = assertExecutableV1Root({
+      stateRoot,
+      rootTaskId: options.rootTaskId,
+      serviceScopeRegistry: options.serviceScopeRegistry
+    }).rootTask;
+  } else if (options.rootTaskId) {
+    rootTask = readRootTask({ stateRoot, rootTaskId: options.rootTaskId }).rootTask;
+    if (rootTask.versions.metricContractVersion !== 'legacy/unavailable'
+      || rootTask.versions.statisticalDefinitionVersion !== 'legacy/unavailable') {
+      throw new Error('legacy-start 不能绕过正式 V1.0 RootTask 的启动约束');
+    }
+  }
   const context = buildContext({
     cwd,
     project: options.project,
@@ -613,13 +649,6 @@ export function startTask(options = {}) {
     authorityChange: options.authorityChange
   });
   const git = captureGit(context.context.gitRoot);
-  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
-  const taskId = options.taskId ?? 'task-' + new Date().toISOString().replace(/[-:.TZ]/g, '')
-    + '-' + crypto.randomUUID().slice(0, 8);
-  const filePath = taskPath(stateRoot, taskId);
-  if (fs.existsSync(filePath) || fs.existsSync(taskRunEventDirectory(stateRoot, taskId))) {
-    throw new Error('TaskRun 已存在: ' + taskId);
-  }
   const taskType = options.taskType ?? derivedTaskType(context);
   const instructionFiles = [
     ...context.filesToRead,
@@ -629,10 +658,10 @@ export function startTask(options = {}) {
   const now = new Date().toISOString();
   const baselineAuthority = captureAuthoritySnapshot(context.context.gitRoot);
   const baselineFiles = captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT]);
-  const createdRootTask = !options.rootTaskId;
-  const rootTask = options.rootTaskId
-    ? readRootTask({ stateRoot, rootTaskId: options.rootTaskId }).rootTask
-    : createRootTask({ stateRoot, summary: options.intent ?? '' }).rootTask;
+  const createdRootTask = legacyCompatibility !== null && !options.rootTaskId;
+  if (!rootTask) {
+    rootTask = createRootTask({ stateRoot, summary: options.intent ?? '' }).rootTask;
+  }
   const task = {
     schemaVersion: 4,
     taskId,
@@ -640,6 +669,11 @@ export function startTask(options = {}) {
     contractBinding: {
       ...rootTask.versions,
       confidence: 'actual'
+    },
+    compatibility: legacyCompatibility === null ? null : {
+      mode: 'legacy',
+      reason: legacyCompatibility,
+      metricExcluded: true
     },
     status: 'running',
     variant: options.variant ?? 'baseline',

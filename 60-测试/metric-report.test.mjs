@@ -27,7 +27,8 @@ function approveActivation(directory, registry) {
   const stateRoot = path.join(directory, 'approval-state');
   const taskId = 'task-metric-report-approval';
   const started = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
     '--task-id', taskId, '--intent', '批准指标报告测试激活', '--system-area', 'metrics'
   ]);
   assert.equal(started.status, 0, started.stderr);
@@ -112,13 +113,13 @@ function decide(stateRoot, registry, requestId, decision, scopeDecision, ruleId)
   assert.equal(result.status, 0, result.stderr);
 }
 
-function completeAcceptedRoot(directory, stateRoot, rootTaskId) {
+function completeAcceptedRoot(directory, stateRoot, registry, rootTaskId) {
   const criteriaHash = hash('metric report acceptance criteria');
   const baseline = run([
     'baseline-freeze', '--state-root', stateRoot, '--root-task-id', rootTaskId,
     '--scope-hash', hash('metric report scope'), '--acceptance-hash', criteriaHash,
     '--budget-ms', '3600000', '--budget-source', 'user-agreed',
-    '--evidence-ref', 'codex:metric-report-baseline'
+    '--evidence-ref', 'user:metric-report-3600000ms-budget'
   ]);
   assert.equal(baseline.status, 0, baseline.stderr);
   const risk = run([
@@ -130,7 +131,8 @@ function completeAcceptedRoot(directory, stateRoot, rootTaskId) {
   const riskEventId = JSON.parse(risk.stdout).rootTask.outcome.residualRisk.latest.eventId;
   const taskId = 'task-metric-report-success';
   const started = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'start', '--state-root', stateRoot, '--scope-registry', registry,
+    '--cwd', SYSTEM_ROOT,
     '--task-id', taskId, '--root-task-id', rootTaskId,
     '--intent', '完成指标报告成功样本'
   ]);
@@ -182,7 +184,7 @@ test('metric report keeps failures in denominators and separates coverage', () =
 
   const success = receive(stateRoot, prepared.registry, 'request-success', '成功完成的任务');
   decide(stateRoot, prepared.registry, success.requestId, 'accepted', 'in-scope', 'code');
-  completeAcceptedRoot(directory, stateRoot, success.rootTaskId);
+  completeAcceptedRoot(directory, stateRoot, prepared.registry, success.rootTaskId);
 
   const rejected = receive(stateRoot, prepared.registry, 'request-rejected', '被拒绝的范围内任务');
   decide(stateRoot, prepared.registry, rejected.requestId, 'rejected', 'in-scope', 'code');

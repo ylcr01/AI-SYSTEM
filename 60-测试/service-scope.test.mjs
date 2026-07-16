@@ -50,7 +50,8 @@ function approveActivation(directory, registry) {
   const stateRoot = path.join(directory, 'state');
   const taskId = 'task-scope-approval';
   const started = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
     '--task-id', taskId, '--intent', '批准测试服务范围激活',
     '--system-area', 'metrics', '--task-type', 'service-scope-contract'
   ]);
@@ -231,7 +232,8 @@ test('metric V1 activation binds new roots without rewriting history', () => {
 
   const v1Request = run(receiveArgs(stateRoot, registry, 'request-after-metric', '激活后请求'));
   assert.equal(v1Request.status, 0, v1Request.stderr);
-  const v1RootId = JSON.parse(v1Request.stdout).request.rootTaskId;
+  const v1RequestRecord = JSON.parse(v1Request.stdout).request;
+  const v1RootId = v1RequestRecord.rootTaskId;
   const v1Root = run(['root-show', '--state-root', stateRoot, '--root-task-id', v1RootId]);
   assert.equal(v1Root.status, 0, v1Root.stderr);
   const boundRoot = JSON.parse(v1Root.stdout).rootTask;
@@ -241,8 +243,39 @@ test('metric V1 activation binds new roots without rewriting history', () => {
   assert.equal(boundRoot.metricContractBound, true);
   assert.equal(boundRoot.metricSample, false);
 
+  const pendingStart = run([
+    'start', '--state-root', stateRoot, '--scope-registry', registry,
+    '--cwd', SYSTEM_ROOT, '--task-id', 'task-metric-pending',
+    '--root-task-id', v1RootId, '--intent', '未决策请求不能启动'
+  ]);
+  assert.equal(pendingStart.status, 1);
+  assert.match(pendingStart.stderr, /必须已 accepted 且明确 in-scope/);
+  const decided = run([
+    'request-decide', '--state-root', stateRoot, '--scope-registry', registry,
+    '--request-id', v1RequestRecord.requestId, '--decision', 'accepted',
+    '--scope-decision', 'in-scope', '--scope-rule-id', 'validated-code-delivery',
+    '--evidence-ref', 'scope:validated-code-delivery'
+  ]);
+  assert.equal(decided.status, 0, decided.stderr);
+  const missingBaseline = run([
+    'start', '--state-root', stateRoot, '--scope-registry', registry,
+    '--cwd', SYSTEM_ROOT, '--task-id', 'task-metric-no-baseline',
+    '--root-task-id', v1RootId, '--intent', '未冻结基线不能启动'
+  ]);
+  assert.equal(missingBaseline.status, 1);
+  assert.match(missingBaseline.stderr, /必须冻结有效的可执行基线/);
+  const frozen = run([
+    'baseline-freeze', '--state-root', stateRoot, '--root-task-id', v1RootId,
+    '--scope-hash', crypto.createHash('sha256').update('scope').digest('hex'),
+    '--acceptance-hash', crypto.createHash('sha256').update('acceptance').digest('hex'),
+    '--budget-ms', '600000', '--budget-source', 'user-agreed',
+    '--evidence-ref', 'user:explicit-600000ms-budget'
+  ]);
+  assert.equal(frozen.status, 0, frozen.stderr);
+
   const started = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'start', '--state-root', stateRoot, '--scope-registry', registry,
+    '--cwd', SYSTEM_ROOT,
     '--task-id', 'task-metric-bound', '--root-task-id', v1RootId,
     '--intent', '验证 TaskRun 继承指标版本'
   ]);

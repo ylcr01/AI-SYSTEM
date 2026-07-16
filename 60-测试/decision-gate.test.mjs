@@ -214,7 +214,7 @@ test('authority baseline changes are blocked for normal tasks and confirmed for 
   })));
 
   const normalStart = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
     '--intent', '普通系统架构实现', '--system-area', 'architecture'
   ]);
   assert.equal(normalStart.status, 0, normalStart.stderr);
@@ -226,7 +226,7 @@ test('authority baseline changes are blocked for normal tasks and confirmed for 
   assert.equal(JSON.parse(blocked.stdout).task.decisionGate.decision, 'blocked');
 
   const evolutionStart = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
     '--intent', '自动演化尝试修改权威基线', '--system-area', 'evolution',
     '--authority-change', 'amendment', '--proposal-id', 'evo-authority-test'
   ]);
@@ -241,7 +241,7 @@ test('authority baseline changes are blocked for normal tasks and confirmed for 
   assert.ok(evolutionGate.signals.some((signal) => signal.code === 'authority-baseline-evolution-target'));
 
   const amendmentStart = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
     '--intent', '用户主动发起独立修宪', '--system-area', 'architecture',
     '--authority-change', 'amendment'
   ]);
@@ -279,7 +279,7 @@ test('task completion rebuilds a tampered view before checking the authority anc
     }
   })));
   const started = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
     '--intent', '普通生命周期实现', '--system-area', 'lifecycle'
   ]);
   assert.equal(started.status, 0, started.stderr);
@@ -410,7 +410,7 @@ test('task lifecycle requires a gate and invalidates approval after context chan
   })));
 
   const start = run([
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root', stateRoot,
     '--cwd', SYSTEM_ROOT,
     '--intent', '验证决策门禁命令',

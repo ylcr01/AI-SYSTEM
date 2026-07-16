@@ -32,7 +32,8 @@ function approveScope(directory, registry) {
   const stateRoot = path.join(directory, 'approval-state');
   const taskId = 'task-request-scope-approval';
   assert.equal(run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT, '--task-id', taskId,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT, '--task-id', taskId,
     '--intent', '批准请求入池测试范围', '--system-area', 'metrics'
   ]).status, 0);
   const gateFile = path.join(directory, 'scope-gate.json');
@@ -108,17 +109,24 @@ test('request intake keeps exact duplicates and immutable legacy decisions', () 
   assert.notEqual(JSON.parse(different.stdout).request.rootTaskId, firstRequest.rootTaskId);
   assert.equal(fs.readdirSync(path.join(stateRoot, 'root-tasks')).length, 2);
 
-  const decided = run([
+  const unresolvedAcceptance = run([
     'request-decide', '--state-root', stateRoot, '--scope-registry', registry,
     '--request-id', 'request-first', '--decision', 'accepted',
     '--scope-decision', 'requires-review', '--evidence-ref', 'user:accepted'
   ]);
+  assert.equal(unresolvedAcceptance.status, 1);
+  assert.match(unresolvedAcceptance.stderr, /必须明确判定为 in-scope/);
+  const decided = run([
+    'request-decide', '--state-root', stateRoot, '--scope-registry', registry,
+    '--request-id', 'request-first', '--decision', 'rejected',
+    '--scope-decision', 'requires-review', '--evidence-ref', 'user:rejected'
+  ]);
   assert.equal(decided.status, 0, decided.stderr);
-  assert.equal(JSON.parse(decided.stdout).request.status, 'accepted');
+  assert.equal(JSON.parse(decided.stdout).request.status, 'rejected');
   const repeated = run([
     'request-decide', '--state-root', stateRoot, '--scope-registry', registry,
-    '--request-id', 'request-first', '--decision', 'accepted',
-    '--scope-decision', 'requires-review', '--evidence-ref', 'user:accepted'
+    '--request-id', 'request-first', '--decision', 'rejected',
+    '--scope-decision', 'requires-review', '--evidence-ref', 'user:rejected'
   ]);
   assert.equal(JSON.parse(repeated.stdout).idempotent, true);
   const reset = run([
@@ -169,7 +177,7 @@ test('request intake binds active scope and validates rule evidence', () => {
     '--evidence-ref', 'scope:production'
   ]);
   assert.equal(outsideAccepted.status, 1);
-  assert.match(outsideAccepted.stderr, /范围外请求不能/);
+  assert.match(outsideAccepted.stderr, /必须明确判定为 in-scope/);
   assert.equal(run([
     'request-decide', '--state-root', stateRoot, '--scope-registry', registry,
     '--request-id', 'request-outside', '--decision', 'rejected',

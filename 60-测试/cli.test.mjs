@@ -415,7 +415,7 @@ test('task outcomes can be recorded and evaluated by variant', () => {
 test('task lifecycle preserves unavailable metrics and finishes idempotently', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-task-run-'));
   const start = run('task-lifecycle.mjs', [
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root',
     temporaryRoot,
     '--cwd',
@@ -471,7 +471,7 @@ test('task lifecycle accepts structured knowledge evidence from a JSON file', ()
     evidenceRefHash: 'sha256:example'
   }]));
   const start = run('task-lifecycle.mjs', [
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root',
     temporaryRoot,
     '--cwd',
@@ -516,7 +516,7 @@ test('task lifecycle rejects raw credentials in knowledge evidence', () => {
     authorization: 'Bearer should-not-be-stored'
   }]));
   const start = run('task-lifecycle.mjs', [
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root',
     temporaryRoot,
     '--cwd',
@@ -570,7 +570,7 @@ test('task lifecycle rejects forged external checks for a strong knowledge decis
   const template = templates.templates.find((item) => item.enabled && localPaths[item.localPathKey]);
   assert.ok(template);
   const start = run('task-lifecycle.mjs', [
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root',
     stateRoot,
     '--cwd',
@@ -622,7 +622,7 @@ test('task lifecycle records internally executed check provenance', () => {
     }]
   }));
   const start = run('task-lifecycle.mjs', [
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root',
     stateRoot,
     '--cwd',
@@ -676,7 +676,7 @@ test('task lifecycle requires an explicit profile and records failed check attem
     }]
   }));
   const start = run('task-lifecycle.mjs', [
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root', stateRoot,
     '--cwd', repositoryRoot,
     '--intent', 'verify failed check attempt records',
@@ -732,7 +732,7 @@ test('task lifecycle cannot complete with unavailable executed checks', () => {
     results: []
   }));
   const start = run('task-lifecycle.mjs', [
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root',
     temporaryRoot,
     '--cwd',
@@ -787,7 +787,7 @@ test('task lifecycle preserves non-ASCII porcelain paths without quoted escapes'
   runGitCommand(repositoryRoot, ['init']);
   fs.writeFileSync(path.join(repositoryRoot, '中文.txt'), 'evidence\n');
   const start = run('task-lifecycle.mjs', [
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root',
     stateRoot,
     '--cwd',

@@ -157,7 +157,8 @@ function requiredJsonObjectFile(name) {
 
 function printHelp() {
   console.log(`用法:
-  node ./40-脚本/task-lifecycle.mjs start --cwd <path> --intent <summary> [--system-area <area>] [--authority-change read-only|amendment] [--proposal-id <evo-id>]
+  node ./40-脚本/task-lifecycle.mjs start --root-task-id <id> --cwd <path> --intent <summary> [--scope-registry <path>] [--system-area <area>] [--authority-change read-only|amendment] [--proposal-id <evo-id>]
+  node ./40-脚本/task-lifecycle.mjs legacy-start --compatibility-reason bootstrap|historical-import|state-repair|test --cwd <path> --intent <summary>
   node ./40-脚本/task-lifecycle.mjs root-create --intent <summary> --source-ref <ref> --content-hash <sha256>
   node ./40-脚本/task-lifecycle.mjs root-show --root-task-id <id>
   node ./40-脚本/task-lifecycle.mjs baseline-freeze --root-task-id <id> --scope-hash <sha256> --acceptance-hash <sha256> --budget-ms <integer> --budget-source user-agreed|cohort-baseline --evidence-ref <ref>
@@ -189,7 +190,8 @@ function printHelp() {
 RootTask 过渡约束:
   root-create 默认建立 legacy/unavailable 记录；显式 V1.0 必须成对绑定已受控激活的指标契约和统计口径。
   request-receive 自动绑定接收时有效的服务范围与指标版本，既有 RootTask 不回填。
-  start 默认按目标创建 RootTask；同一用户目标的后续 TaskRun 用 --root-task-id 显式复用。
+  正式 start 只启动已经 accepted/in-scope 且冻结有效基线的 V1.0 RootTask。
+  legacy-start 只用于启动迁移、修复和测试，不得作为普通任务入口，也不进入正式 V1.0 指标。
 
 finish 可选参数:
   --execute-checks  # 使用时必须同时显式提供 --check-profile
@@ -357,7 +359,7 @@ try {
       noUnauthorizedSideEffects: optionalBoolean('no-unauthorized-side-effects'),
       noBusinessAmbiguity: optionalBoolean('no-business-ambiguity')
     });
-  } else if (command === 'start') {
+  } else if (command === 'start' || command === 'legacy-start') {
     result = startTask({
       cwd: args.cwd,
       intent: optionalString('intent') ?? '',
@@ -366,6 +368,10 @@ try {
       cross: Boolean(args.cross),
       taskId: optionalString('task-id'),
       rootTaskId: optionalString('root-task-id'),
+      serviceScopeRegistry: optionalString('scope-registry'),
+      compatibilityReason: command === 'legacy-start'
+        ? required('compatibility-reason')
+        : null,
       taskType: optionalString('task-type'),
       variant: optionalString('variant') ?? 'baseline',
       risk: optionalString('risk'),

@@ -110,13 +110,13 @@ test('RootTask creates a bounded legacy record without activating V1.0', () => {
   assert.equal(fs.existsSync(path.join(stateRoot, 'root-tasks', 'root-secret')), false);
 });
 
-test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', () => {
+test('formal start fails closed and explicit legacy starts can reuse one goal', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-link-'));
   createRoot(stateRoot);
 
   for (const taskId of ['task-root-link-a', 'task-root-link-b']) {
     const started = run([
-      'start',
+      'legacy-start', '--compatibility-reason', 'test',
       '--state-root', stateRoot,
       '--cwd', SYSTEM_ROOT,
       '--task-id', taskId,
@@ -130,6 +130,11 @@ test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', 
     assert.equal(task.rootTaskId, 'root-test-goal');
     assert.equal(task.contractBinding.metricContractVersion, 'legacy/unavailable');
     assert.equal(task.contractBinding.confidence, 'actual');
+    assert.deepEqual(task.compatibility, {
+      mode: 'legacy',
+      reason: 'test',
+      metricExcluded: true
+    });
     assert.equal(task.baseline.authority.protectionAnchor.schemaVersion, 1);
     assert.deepEqual(task.evidence[0], {
       type: 'root-task',
@@ -148,9 +153,21 @@ test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', 
   assert.deepEqual(rootTask.taskRunIds, ['task-root-link-a', 'task-root-link-b']);
   assert.equal(rootTask.eventCount, 3);
 
+  const missingFormalRoot = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-formal-without-root', '--intent', '正式入口不能隐式建 RootTask'
+  ]);
+  assert.equal(missingFormalRoot.status, 1);
+  assert.match(missingFormalRoot.stderr, /必须显式传入.*root-task-id/);
+  assert.equal(fs.existsSync(path.join(
+    stateRoot,
+    'task-run-events',
+    'task-formal-without-root'
+  )), false);
+
   const automaticIntent = '  验证默认 RootTask   入口  ';
   const automatic = run([
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root', stateRoot,
     '--cwd', SYSTEM_ROOT,
     '--task-id', 'task-default-root',
@@ -162,6 +179,7 @@ test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', 
   assert.match(automaticTask.rootTaskId, /^root-/);
   assert.equal(automaticTask.contractBinding.metricContractVersion, 'legacy/unavailable');
   assert.equal(automaticTask.contractBinding.confidence, 'actual');
+  assert.equal(automaticTask.compatibility.metricExcluded, true);
   const automaticRootResult = run([
     'root-show',
     '--state-root', stateRoot,
@@ -179,7 +197,7 @@ test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', 
 
   const rootCountBeforeDuplicate = fs.readdirSync(path.join(stateRoot, 'root-tasks')).length;
   const duplicateTask = run([
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root', stateRoot,
     '--cwd', SYSTEM_ROOT,
     '--task-id', 'task-default-root',
@@ -194,7 +212,7 @@ test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', 
   );
 
   const rejectedRoot = run([
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root', stateRoot,
     '--cwd', SYSTEM_ROOT,
     '--task-id', 'task-rejected-root',
@@ -214,7 +232,7 @@ test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', 
   );
 
   const missing = run([
-    'start',
+    'legacy-start', '--compatibility-reason', 'test',
     '--state-root', stateRoot,
     '--cwd', SYSTEM_ROOT,
     '--task-id', 'task-missing-root',
@@ -234,7 +252,8 @@ test('TaskRun defaults to one RootTask and explicit starts can reuse one goal', 
 test('delivery and user acceptance events aggregate at RootTask without activating metrics', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-outcome-'));
   const started = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
     '--task-id', 'task-delivery-outcome',
     '--intent', '交付经过验证的结果并等待用户验收',
     '--task-type', 'system'
@@ -339,8 +358,21 @@ test('executable baseline freezes first budget and versions later scope changes'
     '--acceptance-hash', acceptanceHash,
     '--budget-ms', '600000',
     '--budget-source', 'user-agreed',
-    '--evidence-ref', 'codex:baseline-confirmed'
+    '--evidence-ref', 'user:baseline-600000ms-confirmed'
   ];
+  const invalidUserEvidence = run([
+    ...baselineArgs.slice(0, baselineArgs.indexOf('--evidence-ref') + 1),
+    'system:small-task-soft-budget'
+  ]);
+  assert.equal(invalidUserEvidence.status, 1);
+  assert.match(invalidUserEvidence.stderr, /必须引用明确的 user:/);
+  const unavailableCohort = run([
+    ...baselineArgs.slice(0, baselineArgs.indexOf('--budget-source') + 1),
+    'cohort-baseline',
+    ...baselineArgs.slice(baselineArgs.indexOf('--budget-source') + 2)
+  ]);
+  assert.equal(unavailableCohort.status, 1);
+  assert.match(unavailableCohort.stderr, /尚无受控 cohort 基线/);
   const frozen = run(baselineArgs);
   assert.equal(frozen.status, 0, frozen.stderr);
   const frozenRoot = JSON.parse(frozen.stdout).rootTask;
@@ -433,7 +465,8 @@ test('executable baseline freezes first budget and versions later scope changes'
 test('executable baseline cannot be frozen after TaskRun outcome is known', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-late-baseline-'));
   const started = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
     '--task-id', 'task-late-baseline', '--intent', '先产生结果再尝试补预算',
     '--task-type', 'system'
   ]);
@@ -459,8 +492,8 @@ test('executable baseline cannot be frozen after TaskRun outcome is known', () =
     '--scope-hash', hash('late scope'),
     '--acceptance-hash', hash('late acceptance'),
     '--budget-ms', '600000',
-    '--budget-source', 'cohort-baseline',
-    '--evidence-ref', 'cohort:too-late'
+    '--budget-source', 'user-agreed',
+    '--evidence-ref', 'user:too-late-600000ms-budget'
   ]);
   assert.equal(late.status, 1);
   assert.match(late.stderr, /不能事后冻结/);
@@ -469,7 +502,8 @@ test('executable baseline cannot be frozen after TaskRun outcome is known', () =
 test('V1 acceptance binds criteria, residual risk and post-delivery change evidence', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-acceptance-v1-'));
   const started = run([
-    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
     '--task-id', 'task-acceptance-v1', '--intent', '按冻结标准交付并验收',
     '--task-type', 'system'
   ]);
@@ -482,7 +516,7 @@ test('V1 acceptance binds criteria, residual risk and post-delivery change evide
     '--scope-hash', hash('V1 accepted scope'),
     '--acceptance-hash', criteriaHash,
     '--budget-ms', '600000', '--budget-source', 'user-agreed',
-    '--evidence-ref', 'codex:v1-baseline'
+    '--evidence-ref', 'user:v1-600000ms-budget'
   ]);
   assert.equal(frozen.status, 0, frozen.stderr);
   const unresolved = run([

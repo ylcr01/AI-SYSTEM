@@ -5,11 +5,14 @@
 ## 默认运行顺序
 
 1. 确认用户目标是问答、需求、UI、开发、联调、运维还是知识治理。
-2. 对会修改项目或模板的任务运行统一生命周期入口：
+2. 对会修改项目或模板的新用户目标，先走唯一正式 V1 入口链：
 
-       node ./40-脚本/task-lifecycle.mjs start --cwd <目标路径> --intent "<任务摘要>"
+       node ./40-脚本/task-lifecycle.mjs request-receive --intent "<脱敏任务摘要>" --source-ref <用户请求引用> --content-hash <请求内容 SHA-256>
+       node ./40-脚本/task-lifecycle.mjs request-decide --request-id <requestId> --decision accepted --scope-decision in-scope --scope-rule-id <命中的范围规则> --evidence-ref <范围证据引用>
+       node ./40-脚本/task-lifecycle.mjs baseline-freeze --root-task-id <rootTaskId> --scope-hash <确认范围 SHA-256> --acceptance-hash <验收标准 SHA-256> --budget-ms <明确预算毫秒> --budget-source user-agreed --evidence-ref <user:预算确认引用>
+       node ./40-脚本/task-lifecycle.mjs start --root-task-id <rootTaskId> --cwd <目标路径> --intent "<本 TaskRun 摘要>"
 
-   记录返回的 `taskId`。该命令复用 `build-context` 的同一实现并写入 TaskRun，不重复维护上下文解析逻辑。只读问答、评估或诊断仍直接运行：
+   记录返回的 `requestId`、`rootTaskId` 和 `taskId`。正式 `start` 只允许启动已经 `accepted/in-scope`、已冻结有效基线的 V1.0 RootTask；同一用户目标的后续 TaskRun 复用同一 `rootTaskId`。没有明确用户预算且没有受控 cohort 基线时不得启动，不得把 10 分钟小任务软预算冒充指标预算。`legacy-start --compatibility-reason bootstrap|historical-import|state-repair|test` 只用于系统启动前兼容、历史导入、状态修复和测试，不能作为普通任务入口。只读问答、评估或诊断仍直接运行：
 
        node ./40-脚本/build-context.mjs --cwd <目标路径> --intent "<任务摘要>"
 

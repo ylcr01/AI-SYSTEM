@@ -155,14 +155,18 @@ function discoverChecks(root) {
   const templateChecks = manifestChecks(
     templateManifest,
     context.template?.role ?? templateManifest?.role ?? null,
-    root
+    context.templatePath
   ) ?? [];
   let checks;
 
   if (projectChecks) {
-    checks = mergeProjectAndTemplateChecks(projectChecks, templateChecks);
+    checks = mergeProjectAndTemplateChecks(projectChecks, templateChecks, {
+      templateRoot: context.templatePath
+    });
   } else if (templateChecks.length > 0) {
-    checks = templateChecks;
+    checks = mergeProjectAndTemplateChecks([], templateChecks, {
+      templateRoot: context.templatePath
+    });
   } else {
     checks = readPackageScripts(root);
   }

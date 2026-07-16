@@ -48,6 +48,37 @@ function validImpactPath(value) {
   return segments.length > 0 && segments.every((segment) => segment !== '.' && segment !== '..');
 }
 
+function validPortableScript(value, checkRoot) {
+  if (typeof value !== 'string' || !value || /[\0-\x1f\x7f]/.test(value)
+    || path.isAbsolute(value) || /^[A-Za-z]:/.test(value)) {
+    return false;
+  }
+  const normalized = value.replaceAll('\\', '/');
+  const segments = normalized.split('/');
+  if (normalized.startsWith('/') || normalized.includes(':')
+    || normalized.includes('*') || normalized.includes('?')
+    || segments.some((segment) => !segment || segment === '.' || segment === '..')
+    || !/\.(?:c|m)?js$/i.test(normalized)) {
+    return false;
+  }
+  return realFileWithin(checkRoot, value);
+}
+
+function inheritedTemplateCheck(check, templateRoot) {
+  const { portableScript, ...inherited } = check;
+  if (!portableScript) {
+    return inherited;
+  }
+  if (!validPortableScript(portableScript, templateRoot)) {
+    throw new Error('模板检查 ' + check.name + ' 的 portableScript 不安全或不存在');
+  }
+  return {
+    ...inherited,
+    command: process.execPath,
+    args: [fs.realpathSync(path.resolve(templateRoot, portableScript))]
+  };
+}
+
 function validateOpsCheck(check, checkRoot) {
   const issues = [];
   if (!checkRoot || !fs.existsSync(checkRoot) || !fs.statSync(checkRoot).isDirectory()) {
@@ -191,6 +222,17 @@ export function validateManifestChecks(manifest, options = {}) {
     if (check.required !== undefined && typeof check.required !== 'boolean') {
       issues.push({ location: location + '.required', message: '必须是布尔值' });
     }
+    if (check.portableScript !== undefined) {
+      if (!validPortableScript(check.portableScript, options.checkRoot)) {
+        issues.push({ location: location + '.portableScript', message: '必须是 checkRoot 内真实的相对 JavaScript 文件' });
+      }
+      if (check.required !== true) {
+        issues.push({ location: location + '.portableScript', message: '只允许 required 检查声明' });
+      }
+      if (check.sideEffect !== 'none') {
+        issues.push({ location: location + '.sideEffect', message: '可移植检查必须显式声明 none' });
+      }
+    }
     if (check.impacts !== undefined && (
       !Array.isArray(check.impacts)
       || check.impacts.length === 0
@@ -220,12 +262,15 @@ export function manifestChecks(manifest, role = null, checkRoot = null) {
     profiles: check.profiles ?? null,
     sideEffect: check.sideEffect ?? null,
     required: check.required ?? false,
-    impacts: check.impacts ?? null
+    impacts: check.impacts ?? null,
+    ...(check.portableScript === undefined ? {} : { portableScript: check.portableScript })
   }));
 }
 
-export function mergeProjectAndTemplateChecks(projectChecks, templateChecks = []) {
-  const requiredTemplateChecks = templateChecks.filter((check) => check.required === true);
+export function mergeProjectAndTemplateChecks(projectChecks, templateChecks = [], options = {}) {
+  const requiredTemplateChecks = templateChecks
+    .filter((check) => check.required === true)
+    .map((check) => inheritedTemplateCheck(check, options.templateRoot));
   const requiredNames = new Set(requiredTemplateChecks.map((check) => check.name));
   const inheritedProjectChecks = projectChecks.map((check) => {
     const fallback = templateChecks.find((item) => item.name === check.name);

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -23,6 +24,14 @@ test('required template checks cannot be replaced by project checks', () => {
       profiles: ['fast', 'standard', 'full', 'release'],
       sideEffect: 'none',
       required: true
+    },
+    {
+      name: 'template-self-test',
+      command: 'node',
+      args: ['--test'],
+      profiles: ['standard', 'full', 'release'],
+      sideEffect: 'none',
+      required: false
     }
   ];
   const projectChecks = [
@@ -41,13 +50,129 @@ test('required template checks cannot be replaced by project checks', () => {
       profiles: ['standard', 'full', 'release'],
       sideEffect: 'none',
       required: false
+    },
+    {
+      name: 'template-self-test',
+      command: 'npm',
+      args: ['run', 'template-self-test'],
+      profiles: null,
+      sideEffect: null,
+      required: false
     }
   ];
 
   const merged = mergeProjectAndTemplateChecks(projectChecks, templateChecks);
-  assert.deepEqual(merged.map((check) => check.name), ['template-contract', 'unit-test']);
+  assert.deepEqual(
+    merged.map((check) => check.name),
+    ['template-contract', 'unit-test', 'template-self-test']
+  );
   assert.deepEqual(merged[0].args, ['scripts/check-template.mjs']);
+  assert.deepEqual(merged[2].profiles, ['standard', 'full', 'release']);
+  assert.equal(merged[2].sideEffect, 'none');
   assert.deepEqual(selectChecks(merged, 'fast').map((check) => check.name), ['template-contract']);
+});
+
+test('portable required template checks resolve inside the template root', () => {
+  const templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-portable-check-'));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-portable-project-'));
+  fs.mkdirSync(path.join(templateRoot, 'scripts'));
+  fs.writeFileSync(
+    path.join(templateRoot, 'scripts', 'scan.mjs'),
+    'process.stdout.write(process.cwd());\n'
+  );
+  const templateChecks = manifestChecks({
+    role: 'web',
+    checks: [{
+      name: 'security-scan',
+      command: 'pnpm',
+      args: ['run', 'check:security'],
+      portableScript: 'scripts/scan.mjs',
+      profiles: ['fast', 'standard', 'full', 'release'],
+      sideEffect: 'none',
+      required: true
+    }]
+  }, 'web', templateRoot);
+
+  const merged = mergeProjectAndTemplateChecks([], templateChecks, { templateRoot });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].command, process.execPath);
+  assert.deepEqual(merged[0].args, [fs.realpathSync(path.join(templateRoot, 'scripts', 'scan.mjs'))]);
+  assert.equal(Object.hasOwn(merged[0], 'portableScript'), false);
+  const execution = spawnSync(merged[0].command, merged[0].args, {
+    cwd: projectRoot,
+    encoding: 'utf8',
+    windowsHide: true
+  });
+  assert.equal(execution.status, 0, execution.stderr);
+  assert.equal(path.resolve(execution.stdout), path.resolve(projectRoot));
+});
+
+test('portable template checks fail closed on unsafe paths or incomplete metadata', () => {
+  const parentRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-portable-invalid-'));
+  const templateRoot = path.join(parentRoot, 'template');
+  fs.mkdirSync(path.join(templateRoot, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(parentRoot, 'outside.mjs'), 'process.exit(0);\n');
+  const check = {
+    name: 'security-scan',
+    command: 'pnpm',
+    args: ['run', 'check:security'],
+    profiles: ['fast'],
+    sideEffect: 'none',
+    required: true
+  };
+  for (const portableScript of [
+    '../outside.mjs',
+    path.join(parentRoot, 'outside.mjs'),
+    'scripts/missing.mjs',
+    'scripts/../outside.mjs',
+    'scripts/scan.txt',
+    'scripts/scan:stream.mjs'
+  ]) {
+    const issues = validateManifestChecks({
+      role: 'web',
+      checks: [{ ...check, portableScript }]
+    }, { role: 'web', checkRoot: templateRoot });
+    assert.ok(issues.some((issue) => issue.location.endsWith('.portableScript')));
+  }
+  const metadataIssues = validateManifestChecks({
+    role: 'web',
+    checks: [{ ...check, portableScript: 'scripts/missing.mjs', required: false, sideEffect: undefined }]
+  }, { role: 'web', checkRoot: templateRoot });
+  assert.ok(metadataIssues.some((issue) => issue.location.endsWith('.portableScript')
+    && issue.message.includes('required')));
+  assert.ok(metadataIssues.some((issue) => issue.location.endsWith('.sideEffect')));
+});
+
+test('portable template checks reject symbolic-link escape', (t) => {
+  const parentRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-portable-symlink-'));
+  const templateRoot = path.join(parentRoot, 'template');
+  fs.mkdirSync(path.join(templateRoot, 'scripts'), { recursive: true });
+  const outside = path.join(parentRoot, 'outside');
+  const linked = path.join(templateRoot, 'scripts', 'linked');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'scan.mjs'), 'process.exit(0);\n');
+  try {
+    fs.symlinkSync(outside, linked, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'ENOSYS'].includes(error.code)) {
+      t.skip('current platform cannot create a directory symbolic link');
+      return;
+    }
+    throw error;
+  }
+  const issues = validateManifestChecks({
+    role: 'web',
+    checks: [{
+      name: 'security-scan',
+      command: 'pnpm',
+      args: ['run', 'check:security'],
+      portableScript: 'scripts/linked/scan.mjs',
+      profiles: ['fast'],
+      sideEffect: 'none',
+      required: true
+    }]
+  }, { role: 'web', checkRoot: templateRoot });
+  assert.ok(issues.some((issue) => issue.location.endsWith('.portableScript')));
 });
 
 test('ops checks require an explicit no-side-effect declaration', () => {

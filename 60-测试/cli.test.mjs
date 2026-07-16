@@ -100,8 +100,33 @@ test('check planner selects manifest checks by profile', () => {
 
   const standard = run('run-checks.mjs', ['--cwd', modulePath, '--profile', 'standard']);
   assert.equal(standard.status, 0, standard.stderr);
+  const standardOutput = JSON.parse(standard.stdout);
   assert.deepEqual(
-    JSON.parse(standard.stdout).checks.map((check) => check.name),
+    standardOutput.checks.map((check) => check.name),
+    [
+      'text-integrity',
+      'template-security',
+      'web-ele-typecheck'
+    ]
+  );
+  const templateRoot = localPaths['template.web-vben'];
+  const securityCheck = standardOutput.checks.find((check) => check.name === 'template-security');
+  assert.equal(securityCheck.command, process.execPath);
+  assert.deepEqual(securityCheck.args, [
+    fs.realpathSync(path.join(templateRoot, 'scripts', 'check-template-security.mjs'))
+  ]);
+});
+
+test('template check planner keeps template-only self tests', () => {
+  const localPaths = JSON.parse(fs.readFileSync(
+    path.join(SYSTEM_ROOT, '10-注册表', 'local.paths.json'),
+    'utf8'
+  ));
+  const templateRoot = localPaths['template.web-vben'];
+  const result = run('run-checks.mjs', ['--cwd', templateRoot, '--profile', 'standard']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    JSON.parse(result.stdout).checks.map((check) => check.name),
     [
       'text-integrity',
       'template-security',

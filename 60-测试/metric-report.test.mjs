@@ -275,33 +275,83 @@ test('metric report keeps failures in denominators and separates coverage', () =
   ]);
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
-  assert.equal(report.northStar.value, 0.5);
-  assert.equal(report.northStar.numerator, 1);
-  assert.equal(report.northStar.denominator, 2);
-  assert.equal(report.taskAcceptanceRate.value, 2 / 3);
-  assert.equal(report.taskAcceptanceRate.denominator, 3);
+  assert.equal(report.schemaVersion, 2);
+  assert.equal(report.northStar.value, null);
+  assert.equal(report.northStar.confidence, 'unavailable');
+  assert.equal(report.northStar.reason, 'host-request-capture-unavailable');
+  assert.deepEqual(report.northStar.limitations, ['host-request-capture-unavailable']);
+  assert.equal(report.northStar.sourcePopulationScope, 'host-request-goals');
+  assert.equal(
+    report.northStar.metricDenominatorScope,
+    'accepted-nonexcluded-v1-root-tasks'
+  );
+  assert.equal(report.taskAcceptanceRate.value, null);
+  assert.equal(report.taskAcceptanceRate.confidence, 'unavailable');
+  assert.equal(
+    report.taskAcceptanceRate.metricDenominatorScope,
+    'effective-nonduplicate-non-out-of-scope-host-goals'
+  );
+  assert.equal(report.observedCohort.sourcePopulationScope, 'request-intake-recorded-cohort');
+  assert.equal(report.observedCohort.northStar.value, 0.5);
+  assert.equal(report.observedCohort.northStar.numerator, 1);
+  assert.equal(report.observedCohort.northStar.denominator, 2);
+  assert.equal(report.observedCohort.taskAcceptanceRate.value, 2 / 3);
+  assert.equal(report.observedCohort.taskAcceptanceRate.denominator, 3);
   assert.deepEqual(report.coverage, {
-    totalRequests: 7,
-    uniqueRequests: 6,
-    duplicateRequests: 1,
-    governedV1Requests: 5,
-    legacyRequests: 1,
-    inScope: 4,
-    outOfScope: 1,
-    requiresReview: 0,
-    pendingDecision: 0,
-    allowedExclusions: 1,
-    outsideRequests: [{ requestId: outside.requestId, rootTaskId: outside.rootTaskId }]
+    populationScope: 'request-intake-recorded-cohort',
+    recordedRequests: 7,
+    recordedUniqueRequests: 6,
+    recordedDuplicateRequests: 1,
+    recordedGovernedV1Requests: 5,
+    recordedLegacyRequests: 1,
+    recordedInScope: 4,
+    recordedOutOfScope: 1,
+    recordedRequiresReview: 0,
+    recordedPendingDecision: 0,
+    recordedAllowedExclusions: 1,
+    recordedOutsideRequests: [{ requestId: outside.requestId, rootTaskId: outside.rootTaskId }],
+    hostCapture: {
+      status: 'unavailable',
+      confidence: 'unavailable',
+      reason: 'host-request-capture-unavailable',
+      observedHostGoals: null,
+      matchedRecordedRequests: null,
+      captureRate: {
+        value: null,
+        numerator: null,
+        denominator: null,
+        confidence: 'unavailable',
+        reason: 'host-request-capture-unavailable'
+      }
+    }
   });
-  assert.equal(report.antiGaming.status, 'passed');
-  assert.ok(report.samples.find((item) => item.requestId === incomplete.requestId)
+  assert.equal(Object.hasOwn(report.coverage, 'totalRequests'), false);
+  assert.equal(Object.hasOwn(report.coverage, 'outsideRequests'), false);
+  assert.equal(Object.hasOwn(report, 'samples'), false);
+  assert.equal(report.antiGaming.status, 'unavailable');
+  assert.deepEqual(report.antiGaming.anomalyCounts, { reportPeriod: 0, globalState: 0 });
+  assert.equal(report.observedCohort.knownAnomalyStatus, 'none-detected');
+  assert.deepEqual(report.observedCohort.knownAnomalyScopes, [
+    'report-period-recorded-cohort',
+    'global-state'
+  ]);
+  assert.deepEqual(report.observedCohort.anomalies, []);
+  assert.ok(report.observedCohort.samples.find((item) => item.requestId === incomplete.requestId)
     .reasons.includes('executable-baseline-missing'));
   const emptyPeriod = run([
     'metrics-report', '--state-root', stateRoot, '--scope-registry', prepared.registry,
     '--received-from', '2999-01-01T00:00:00Z'
   ]);
   assert.equal(emptyPeriod.status, 0, emptyPeriod.stderr);
-  assert.equal(JSON.parse(emptyPeriod.stdout).antiGaming.status, 'passed');
+  const emptyPeriodReport = JSON.parse(emptyPeriod.stdout);
+  assert.equal(emptyPeriodReport.antiGaming.status, 'unavailable');
+  assert.equal(emptyPeriodReport.observedCohort.northStar.denominator, 0);
+  assert.equal(emptyPeriodReport.observedCohort.northStar.reason, 'no-accepted-v1-root-tasks');
+  assert.equal(emptyPeriodReport.observedCohort.taskAcceptanceRate.denominator, 0);
+  assert.equal(
+    emptyPeriodReport.observedCohort.taskAcceptanceRate.reason,
+    'no-effective-v1-requests'
+  );
 
   const rework = run([
     'post-delivery-change', '--state-root', stateRoot, '--root-task-id', success.rootTaskId,
@@ -313,8 +363,8 @@ test('metric report keeps failures in denominators and separates coverage', () =
     'metrics-report', '--state-root', stateRoot, '--scope-registry', prepared.registry
   ]);
   assert.equal(afterRework.status, 0, afterRework.stderr);
-  assert.equal(JSON.parse(afterRework.stdout).northStar.numerator, 0);
-  assert.equal(JSON.parse(afterRework.stdout).northStar.value, 0);
+  assert.equal(JSON.parse(afterRework.stdout).observedCohort.northStar.numerator, 0);
+  assert.equal(JSON.parse(afterRework.stdout).observedCohort.northStar.value, 0);
 
   const orphan = run([
     'root-create', '--state-root', stateRoot, '--root-task-id', 'root-orphan-v1',
@@ -332,9 +382,36 @@ test('metric report keeps failures in denominators and separates coverage', () =
   assert.equal(guardedReport.antiGaming.status, 'failed');
   assert.equal(guardedReport.northStar.value, null);
   assert.equal(guardedReport.northStar.confidence, 'unavailable');
+  assert.deepEqual(guardedReport.northStar.limitations, [
+    'host-request-capture-unavailable',
+    'known-record-anomalies'
+  ]);
+  assert.equal(guardedReport.coverage.hostCapture.status, 'unavailable');
+  assert.equal(guardedReport.observedCohort.northStar.value, null);
+  assert.equal(guardedReport.observedCohort.northStar.reason, 'known-record-anomalies');
+  assert.equal(guardedReport.observedCohort.knownAnomalyStatus, 'detected');
+  assert.deepEqual(guardedReport.antiGaming.anomalyCounts, {
+    reportPeriod: 0,
+    globalState: 1
+  });
   assert.ok(guardedReport.antiGaming.anomalies.some((item) => (
-    item.code === 'v1-root-without-unique-request'
+    item.code === 'v1-root-without-unique-request' && item.scope === 'global-state'
   )));
+
+  const bounded = run([
+    'metrics-report', '--state-root', stateRoot, '--scope-registry', prepared.registry,
+    '--received-from', '2000-01-01T00:00:00Z'
+  ]);
+  assert.equal(bounded.status, 0, bounded.stderr);
+  const boundedReport = JSON.parse(bounded.stdout);
+  assert.equal(boundedReport.antiGaming.status, 'failed');
+  assert.equal(boundedReport.observedCohort.northStar.value, 0);
+  assert.equal(boundedReport.observedCohort.knownAnomalyStatus, 'none-detected');
+  assert.deepEqual(
+    boundedReport.observedCohort.knownAnomalyScopes,
+    ['report-period-recorded-cohort']
+  );
+  assert.deepEqual(boundedReport.observedCohort.anomalies, []);
 });
 
 test('metric report keeps zero denominators unavailable and validates periods', () => {
@@ -345,6 +422,10 @@ test('metric report keeps zero denominators unavailable and validates periods', 
   assert.equal(report.northStar.value, null);
   assert.equal(report.northStar.confidence, 'unavailable');
   assert.equal(report.taskAcceptanceRate.value, null);
+  assert.equal(report.coverage.recordedRequests, 0);
+  assert.equal(report.coverage.hostCapture.captureRate.value, null);
+  assert.equal(report.antiGaming.status, 'unavailable');
+  assert.equal(report.observedCohort.knownAnomalyStatus, 'none-detected');
 
   const invalid = run([
     'metrics-report', '--state-root', directory,

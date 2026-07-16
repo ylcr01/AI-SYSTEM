@@ -39,7 +39,24 @@ function guardedRatio(numerator, denominator, emptyReason, anomalyCount) {
     ...result,
     value: null,
     confidence: 'unavailable',
-    reason: 'anti-gaming-anomalies'
+    reason: 'known-record-anomalies'
+  };
+}
+
+function unavailablePopulationMetric(name, metricDenominatorScope, anomalyCount) {
+  return {
+    name,
+    value: null,
+    numerator: null,
+    denominator: null,
+    confidence: 'unavailable',
+    reason: 'host-request-capture-unavailable',
+    limitations: [
+      'host-request-capture-unavailable',
+      ...(anomalyCount === 0 ? [] : ['known-record-anomalies'])
+    ],
+    sourcePopulationScope: 'host-request-goals',
+    metricDenominatorScope
   };
 }
 
@@ -175,6 +192,8 @@ export function buildMetricReport(options = {}) {
     (!receivedFrom || request.receivedAt >= receivedFrom)
     && (!receivedBefore || request.receivedAt < receivedBefore)
   ));
+  const requestIds = new Set(requests.map((request) => request.requestId));
+  const hasPeriodBoundary = Boolean(receivedFrom || receivedBefore);
   const roots = readRoots(root);
   const rootsById = new Map(roots.map((item) => [item.rootTaskId, item]));
   const requestsById = new Map(allRequests.map((item) => [item.requestId, item]));
@@ -183,20 +202,22 @@ export function buildMetricReport(options = {}) {
   const publishedScopes = new Map(scopeState.versions.map((item) => (
     [item.contract.version, item.contractHash]
   )));
-  const anomalies = [];
+  const globalStateAnomalies = [];
+  const periodAnomalies = [];
   const evaluations = [];
   const outside = [];
   const coverage = {
-    totalRequests: requests.length,
-    uniqueRequests: 0,
-    duplicateRequests: 0,
-    governedV1Requests: 0,
-    legacyRequests: 0,
-    inScope: 0,
-    outOfScope: 0,
-    requiresReview: 0,
-    pendingDecision: 0,
-    allowedExclusions: 0
+    populationScope: 'request-intake-recorded-cohort',
+    recordedRequests: requests.length,
+    recordedUniqueRequests: 0,
+    recordedDuplicateRequests: 0,
+    recordedGovernedV1Requests: 0,
+    recordedLegacyRequests: 0,
+    recordedInScope: 0,
+    recordedOutOfScope: 0,
+    recordedRequiresReview: 0,
+    recordedPendingDecision: 0,
+    recordedAllowedExclusions: 0
   };
   let acceptanceNumerator = 0;
   let acceptanceDenominator = 0;
@@ -208,8 +229,9 @@ export function buildMetricReport(options = {}) {
       continue;
     }
     if (allUniqueRoots.has(request.rootTaskId)) {
-      anomalies.push({
+      globalStateAnomalies.push({
         code: 'multiple-unique-requests-share-root',
+        scope: 'global-state',
         rootTaskId: request.rootTaskId,
         requestIds: [allUniqueRoots.get(request.rootTaskId), request.requestId]
       });
@@ -220,54 +242,70 @@ export function buildMetricReport(options = {}) {
 
   for (const request of requests) {
     if (request.deduplication.status === 'duplicate') {
-      coverage.duplicateRequests += 1;
+      coverage.recordedDuplicateRequests += 1;
       const original = requestsById.get(request.deduplication.duplicateOf);
       if (!original || original.rootTaskId !== request.rootTaskId
         || original.contentHash !== request.contentHash
         || original.sourceReference !== request.sourceReference) {
-        anomalies.push({ code: 'duplicate-link-invalid', requestId: request.requestId });
+        periodAnomalies.push({
+          code: 'duplicate-link-invalid',
+          scope: 'report-period-recorded-cohort',
+          requestId: request.requestId
+        });
       }
       continue;
     }
 
-    coverage.uniqueRequests += 1;
+    coverage.recordedUniqueRequests += 1;
     const rootTask = rootsById.get(request.rootTaskId);
     if (!rootTask) {
-      anomalies.push({ code: 'request-root-missing', requestId: request.requestId });
+      periodAnomalies.push({
+        code: 'request-root-missing',
+        scope: 'report-period-recorded-cohort',
+        requestId: request.requestId
+      });
       continue;
     }
     if (rootTask.sourceReference !== 'request:' + request.requestId
       || rootTask.contentHash !== request.contentHash
       || rootTask.versions.serviceScopeVersion !== request.serviceScopeVersion) {
-      anomalies.push({ code: 'request-root-binding-mismatch', requestId: request.requestId });
+      periodAnomalies.push({
+        code: 'request-root-binding-mismatch',
+        scope: 'report-period-recorded-cohort',
+        requestId: request.requestId
+      });
       continue;
     }
     if (!isV1(rootTask)) {
-      coverage.legacyRequests += 1;
+      coverage.recordedLegacyRequests += 1;
       continue;
     }
-    coverage.governedV1Requests += 1;
+    coverage.recordedGovernedV1Requests += 1;
     if (request.serviceScopeVersion === LEGACY_CONTRACT_VERSION
       || publishedScopes.get(request.serviceScopeVersion) !== request.serviceScopeContractHash) {
-      anomalies.push({ code: 'service-scope-evidence-missing', requestId: request.requestId });
+      periodAnomalies.push({
+        code: 'service-scope-evidence-missing',
+        scope: 'report-period-recorded-cohort',
+        requestId: request.requestId
+      });
       continue;
     }
 
     const scopeDecision = request.decision?.scopeDecision ?? null;
     if (scopeDecision === 'out-of-scope') {
-      coverage.outOfScope += 1;
+      coverage.recordedOutOfScope += 1;
       outside.push({ requestId: request.requestId, rootTaskId: rootTask.rootTaskId });
       continue;
     }
     if (scopeDecision === 'in-scope') {
-      coverage.inScope += 1;
+      coverage.recordedInScope += 1;
     } else if (scopeDecision === 'requires-review') {
-      coverage.requiresReview += 1;
+      coverage.recordedRequiresReview += 1;
     } else {
-      coverage.pendingDecision += 1;
+      coverage.recordedPendingDecision += 1;
     }
     if (rootTask.outcome.exclusion) {
-      coverage.allowedExclusions += 1;
+      coverage.recordedAllowedExclusions += 1;
       evaluations.push({
         rootTaskId: rootTask.rootTaskId,
         requestId: request.requestId,
@@ -300,39 +338,99 @@ export function buildMetricReport(options = {}) {
 
   for (const rootTask of roots) {
     if (isV1(rootTask) && !allUniqueRoots.has(rootTask.rootTaskId)) {
-      anomalies.push({ code: 'v1-root-without-unique-request', rootTaskId: rootTask.rootTaskId });
+      globalStateAnomalies.push({
+        code: 'v1-root-without-unique-request',
+        scope: 'global-state',
+        rootTaskId: rootTask.rootTaskId
+      });
     }
   }
 
+  const cohortGlobalAnomalies = globalStateAnomalies.filter((anomaly) => (
+    !hasPeriodBoundary
+    || anomaly.requestIds?.some((requestId) => requestIds.has(requestId))
+  ));
+  const cohortAnomalies = [...periodAnomalies, ...cohortGlobalAnomalies];
+  const knownAnomalies = [...globalStateAnomalies, ...periodAnomalies];
+
+  const observedNorthStar = {
+    name: '已记录 cohort 的时间预算内首次验收通过率',
+    metricDenominatorScope: 'recorded-accepted-nonexcluded-v1-root-tasks',
+    ...guardedRatio(
+      northStarNumerator,
+      northStarDenominator,
+      'no-accepted-v1-root-tasks',
+      cohortAnomalies.length
+    )
+  };
+  const observedTaskAcceptanceRate = {
+    name: '已记录 cohort 的任务承接率',
+    metricDenominatorScope: 'recorded-effective-nonduplicate-non-out-of-scope-goals',
+    ...guardedRatio(
+      acceptanceNumerator,
+      acceptanceDenominator,
+      'no-effective-v1-requests',
+      cohortAnomalies.length
+    )
+  };
+
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     metricContractVersion: METRIC_CONTRACT_VERSION,
     statisticalDefinitionVersion: METRIC_CONTRACT_VERSION,
     generatedAt,
     period: { receivedFrom, receivedBefore, outcomeSnapshotAt: generatedAt },
-    northStar: {
-      name: '时间预算内首次验收通过率',
-      ...guardedRatio(
-        northStarNumerator,
-        northStarDenominator,
-        'no-accepted-v1-root-tasks',
-        anomalies.length
-      )
+    northStar: unavailablePopulationMetric(
+      '时间预算内首次验收通过率',
+      'accepted-nonexcluded-v1-root-tasks',
+      knownAnomalies.length
+    ),
+    taskAcceptanceRate: unavailablePopulationMetric(
+      '任务承接率',
+      'effective-nonduplicate-non-out-of-scope-host-goals',
+      knownAnomalies.length
+    ),
+    observedCohort: {
+      sourcePopulationScope: 'request-intake-recorded-cohort',
+      northStar: observedNorthStar,
+      taskAcceptanceRate: observedTaskAcceptanceRate,
+      knownAnomalyStatus: cohortAnomalies.length === 0 ? 'none-detected' : 'detected',
+      knownAnomalyScopes: [
+        'report-period-recorded-cohort',
+        ...(cohortGlobalAnomalies.length > 0 || !hasPeriodBoundary ? ['global-state'] : [])
+      ],
+      anomalies: cohortAnomalies,
+      samples: evaluations
     },
-    taskAcceptanceRate: {
-      name: '任务承接率',
-      ...guardedRatio(
-        acceptanceNumerator,
-        acceptanceDenominator,
-        'no-effective-v1-requests',
-        anomalies.length
-      )
+    coverage: {
+      ...coverage,
+      recordedOutsideRequests: outside,
+      hostCapture: {
+        status: 'unavailable',
+        confidence: 'unavailable',
+        reason: 'host-request-capture-unavailable',
+        observedHostGoals: null,
+        matchedRecordedRequests: null,
+        captureRate: {
+          value: null,
+          numerator: null,
+          denominator: null,
+          confidence: 'unavailable',
+          reason: 'host-request-capture-unavailable'
+        }
+      }
     },
-    coverage: { ...coverage, outsideRequests: outside },
-    samples: evaluations,
     antiGaming: {
-      status: anomalies.length === 0 ? 'passed' : 'failed',
-      anomalies
+      status: knownAnomalies.length === 0 ? 'unavailable' : 'failed',
+      confidence: knownAnomalies.length === 0 ? 'unavailable' : 'actual',
+      reason: knownAnomalies.length === 0
+        ? 'host-request-capture-unavailable'
+        : 'known-anomalies-detected',
+      anomalyCounts: {
+        reportPeriod: periodAnomalies.length,
+        globalState: globalStateAnomalies.length
+      },
+      anomalies: knownAnomalies
     },
     stateRoot: root
   };

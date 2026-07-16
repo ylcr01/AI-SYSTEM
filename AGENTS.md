@@ -18,6 +18,8 @@
 
    `node` 不在 PATH 时，先使用 Codex 工作区依赖解析能力定位内置 Node.js 运行时，再执行对应脚本；不能因为运行时路径问题跳过上下文解析或 TaskRun。
 
+   当前 `request-receive` 和 `request-decide` 仍依赖 AI 显式调用，宿主没有自动生成“全部新用户目标”事件；只读问答、评估和诊断也不进入 request-intake。因此 `metrics-report` 只能把入池记录作为 observed cohort，不能把记录数称为宿主请求总数或据此证明总体覆盖率。宿主目标全集、目标边界和 intake 映射证据实现前，正式北极星和任务承接率必须保持 `unavailable`；整体防作弊在发现已知异常时可以判为 `failed`，没有发现已知异常时也只能为 `unavailable`，只有完整宿主捕获且没有异常时才允许为 `passed`。记录内分子、分母和值只能作为描述性事实，记录内零个已知异常不能表述为防作弊通过。
+
    本系统自身的架构、生命周期、指标、演化或治理任务必须向上述统一入口传入对应的 `--system-area architecture|lifecycle|metrics|evolution|governance`。入口只返回结构化权威基线元数据并按需路由正文；外部项目不加载。独立修宪任务另传 `--authority-change amendment`，gate 的 `context.targetFiles` 必须使用明确路径；普通任务和自动演化不得修改权威基线。
 
 3. 读取解析结果返回的实际 Git 根、项目入口、模板入口和建议 Skill。
@@ -43,7 +45,7 @@
        node ./40-脚本/task-lifecycle.mjs risk-record --root-task-id <rootTaskId> --risk-hash <风险摘要 SHA-256> --risk-status <status> --evidence-ref <证据引用>
        node ./40-脚本/task-lifecycle.mjs accept --root-task-id <rootTaskId> <验收参数>
 
-   新残留风险事件必须绑定最新正式交付；产生新交付后旧风险不能沿用。正式北极星和承接率只由 `metrics-report` 从请求、RootTask、TaskRun 和验收事件计算，RootTask 当前视图不自行给出指标结论。
+   新残留风险事件必须绑定最新正式交付；产生新交付后旧风险不能沿用。正式北极星和承接率只由 `metrics-report` 从请求、RootTask、TaskRun 和验收事件计算，RootTask 当前视图不自行给出指标结论；宿主请求捕获不可验证时不得把 observed cohort 比率当成正式总体指标。
 13. 交付修改、验证、残留风险和知识处理结果。
 
 ## 能力路由

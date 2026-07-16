@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { aggregateRecords, groupByCohort, readOutcomeRecords } from './evaluation.mjs';
+import { assertEvolutionTargetsAllowed } from './authority-baseline.mjs';
 import { findGitRoot, runGit, SYSTEM_ROOT } from './registry.mjs';
 
 const TARGET_TYPES = new Set(['workflow', 'skill', 'policy', 'check', 'knowledge', 'template']);
@@ -220,6 +221,7 @@ export function createProposal(options = {}) {
     throw new Error('至少需要一个 target file');
   }
   const targets = captureTargets(cwd, targetFiles);
+  assertEvolutionTargetsAllowed(targets);
   const taskIds = [...new Set(splitValues(options.evidenceTaskIds))];
   const evidence = loadEvidence(stateRoot, taskIds);
   const minimumEvidence = requiredEvidence(options.scope);
@@ -606,6 +608,7 @@ export function promoteProposal(options = {}) {
   if (proposal.target.type === 'template') {
     throw new Error('V1 不自动晋升模板变更');
   }
+  assertEvolutionTargetsAllowed(proposal.target.files);
   if (currentTargetFingerprint(proposal) !== proposal.baseline.fingerprint) {
     throw new Error('目标文件已发生 base hash 漂移');
   }

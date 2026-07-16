@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildContext } from './context-builder.mjs';
+import { authorityBaselineSnapshot, isAuthorityBaselinePath } from './authority-baseline.mjs';
 import {
   assertDecisionGateAllowsCompletion,
   emptyDecisionGate,
@@ -122,6 +123,97 @@ function captureGit(gitRoot) {
     status: status ?? [],
     confidence: status === null ? 'unavailable' : 'actual'
   };
+}
+
+function authorityGateInput(task, input) {
+  const targetFiles = input?.context?.targetFiles ?? [];
+  const gitRoot = task.context?.context?.gitRoot ?? SYSTEM_ROOT;
+  if (!targetFiles.some((filePath) => isAuthorityBaselinePath(filePath, gitRoot))) {
+    return input;
+  }
+  const authority = task.context?.authorityBaseline;
+  const signals = [...(input.signals ?? [])];
+  const questions = [...(input.questions ?? [])];
+  if (task.evolution?.proposalId) {
+    signals.push({
+      code: 'authority-baseline-evolution-target',
+      kind: 'safety-blocker',
+      source: 'policy',
+      evidenceRef: '自动演化不得修改 V1.0 权威基线'
+    });
+  } else if (authority?.changeMode !== 'amendment') {
+    signals.push({
+      code: 'authority-baseline-change-not-amendment',
+      kind: 'authorization-gap',
+      source: 'policy',
+      evidenceRef: '普通任务不得修改 V1.0 权威基线'
+    });
+  } else {
+    signals.push({
+      code: 'authority-baseline-amendment',
+      kind: 'high-risk',
+      source: 'policy',
+      evidenceRef: authority.id + '@' + authority.version
+    });
+    questions.push({
+      id: 'confirm-authority-baseline-amendment',
+      question: '是否按当前范围和环境执行这次独立修宪？',
+      recommendation: '确认影响分析、兼容、验证和回退均已覆盖后再批准',
+      impact: '将修改已冻结的 V1.0 权威基线'
+    });
+  }
+  const git = captureGit(gitRoot);
+  return {
+    ...input,
+    context: {
+      ...input.context,
+      environment: {
+        gitRoot: path.resolve(gitRoot),
+        branch: git.branch,
+        head: git.head,
+        authorityId: authority?.id ?? null,
+        authorityVersion: authority?.version ?? null
+      }
+    },
+    signals,
+    questions
+  };
+}
+
+function assertAuthorityBaselineCompletion(task, status) {
+  if (status !== 'completed') {
+    return;
+  }
+  const gitRoot = task.context?.context?.gitRoot;
+  const git = captureGit(gitRoot);
+  const baselineSha256 = task.baseline?.authority?.sha256
+    ?? task.context?.authorityBaseline?.sha256
+    ?? null;
+  const changed = baselineSha256
+    ? authorityBaselineSnapshot().sha256 !== baselineSha256
+    : changedPaths(git.status).some((filePath) => isAuthorityBaselinePath(filePath, gitRoot));
+  if (!changed) {
+    return;
+  }
+  if (task.evolution?.proposalId) {
+    throw new Error('自动演化 TaskRun 不得修改 V1.0 权威基线');
+  }
+  const authority = task.context?.authorityBaseline;
+  const gate = task.decisionGate;
+  if (authority?.changeMode !== 'amendment'
+    || gate?.decision !== 'confirm'
+    || gate.resolution?.status !== 'approved') {
+    throw new Error('普通任务不能修改 V1.0 权威基线');
+  }
+  if (!gate.context?.targetFiles?.some((filePath) => isAuthorityBaselinePath(filePath, gitRoot))) {
+    throw new Error('修宪确认范围未包含 V1.0 权威基线');
+  }
+  const environment = gate.context?.environment;
+  if (path.resolve(environment?.gitRoot ?? '') !== path.resolve(gitRoot)
+    || environment?.branch !== git.branch
+    || environment?.head !== git.head) {
+    throw new Error('修宪环境已变化，需要重新评估并确认');
+  }
 }
 
 function taskPath(stateRoot, taskId) {
@@ -422,7 +514,9 @@ export function startTask(options = {}) {
     project: options.project,
     template: options.template,
     intent: options.intent ?? '',
-    cross: options.cross
+    cross: options.cross,
+    systemArea: options.systemArea,
+    authorityChange: options.authorityChange
   });
   const git = captureGit(context.context.gitRoot);
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
@@ -459,6 +553,7 @@ export function startTask(options = {}) {
     context,
     baseline: {
       git,
+      authority: authorityBaselineSnapshot(context.context.gitRoot),
       files: captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT])
     },
     execution: {
@@ -502,7 +597,7 @@ export function gateTask(options = {}) {
   const task = readTask(filePath);
   assertTaskIsMutable(task);
   const previousGate = task.decisionGate;
-  const decisionGate = evaluateDecisionGate(options.gate);
+  const decisionGate = evaluateDecisionGate(authorityGateInput(task, options.gate));
   if (previousGate?.decisionContextHash === decisionGate.decisionContextHash) {
     decisionGate.resolution = previousGate.resolution ?? null;
   }
@@ -547,6 +642,7 @@ export function finishTask(options = {}) {
     return { task, filePath, stateRoot, idempotent: true };
   }
   assertDecisionGateAllowsCompletion(task, status);
+  assertAuthorityBaselineCompletion(task, status);
 
   const finishedAt = new Date().toISOString();
   let checkExecution;

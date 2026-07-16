@@ -132,7 +132,7 @@ function requiredJsonObjectFile(name) {
 
 function printHelp() {
   console.log(`用法:
-  node ./40-脚本/task-lifecycle.mjs start --cwd <path> --intent <summary> [--proposal-id <evo-id>]
+  node ./40-脚本/task-lifecycle.mjs start --cwd <path> --intent <summary> [--system-area <area>] [--authority-change read-only|amendment] [--proposal-id <evo-id>]
   node ./40-脚本/task-lifecycle.mjs gate --task-id <id> --gate-file <json>
   node ./40-脚本/task-lifecycle.mjs confirm --task-id <id> --decision-context-hash <hash> --decision approve|reject
   node ./40-脚本/task-lifecycle.mjs finish --task-id <id> --status <status>
@@ -176,6 +176,8 @@ try {
       risk: optionalString('risk'),
       complexity: optionalString('complexity'),
       proposalId: optionalString('proposal-id'),
+      systemArea: optionalString('system-area'),
+      authorityChange: optionalString('authority-change'),
       stateRoot: optionalString('state-root')
     });
   } else if (command === 'gate') {

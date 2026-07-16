@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveAuthorityBaseline } from './authority-baseline.mjs';
 import { validateManifestRoutes } from './check-plan.mjs';
 import { publicContext, resolveContext, SYSTEM_ROOT, VALID_ROLES } from './registry.mjs';
 import { inferRoleFromContext, selectSkills } from './routing.mjs';
@@ -89,10 +90,16 @@ export function buildContext(options = {}) {
     role,
     crossRepository: Boolean(options.cross)
   });
+  const authorityBaseline = resolveAuthorityBaseline({
+    gitRoot: context.gitRoot,
+    systemArea: options.systemArea,
+    authorityChange: options.authorityChange
+  });
   const filesToRead = [
     existingFile(context.projectPath, context.project?.entrypoints?.agents),
     existingFile(context.modulePath ?? context.gitRoot, 'AGENTS.md'),
     existingFile(context.templatePath, context.template?.entrypoints?.agents),
+    authorityBaseline?.path,
     ...routedKnowledgeFiles(
       context.modulePath ?? context.gitRoot,
       '.ai/manifest.json',
@@ -111,6 +118,7 @@ export function buildContext(options = {}) {
     context: publicContext(context),
     intent: options.intent ?? '',
     role,
+    authorityBaseline,
     skills: skills.map((skill) => ({
       ...skill,
       absolutePath: path.join(SYSTEM_ROOT, skill.path)

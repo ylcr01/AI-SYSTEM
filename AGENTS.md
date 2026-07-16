@@ -15,6 +15,8 @@
 
    `node` 不在 PATH 时，先使用 Codex 工作区依赖解析能力定位内置 Node.js 运行时，再执行对应脚本；不能因为运行时路径问题跳过上下文解析或 TaskRun。
 
+   本系统自身的架构、生命周期、指标、演化或治理任务必须向上述统一入口传入对应的 `--system-area architecture|lifecycle|metrics|evolution|governance`。入口只返回结构化权威基线元数据并按需路由正文；外部项目不加载。独立修宪任务另传 `--authority-change amendment`，gate 的 `context.targetFiles` 必须使用明确路径；普通任务和自动演化不得修改权威基线。
+
 3. 读取解析结果返回的实际 Git 根、项目入口、模板入口和建议 Skill。
 4. 再读取目标代码、直接调用方、配置和测试。
 5. 只加载本次命中的 Skill；不读取全部能力模块、全部模板、全部项目或治理历史。

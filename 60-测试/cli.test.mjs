@@ -904,6 +904,25 @@ test('evolution proposal links real task evidence and captures base hashes', () 
   )), true);
 });
 
+test('automatic evolution rejects the V1.0 authoritative baseline as a target', () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-evolution-authority-'));
+  const result = run('manage-evolution.mjs', [
+    'propose',
+    '--state-root', temporaryRoot,
+    '--cwd', SYSTEM_ROOT,
+    '--target-type', 'policy',
+    '--scope', 'system',
+    '--target-files', '70-文档/10-架构/40-AI软件工程操作系统V1.0权威基线.md',
+    '--problem', '尝试自动修改权威基线',
+    '--hypothesis', '该目标必须被保护门禁拒绝',
+    '--risk', 'high',
+    '--rollback-plan', '不应产生提案'
+  ]);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /不得把 V1.0 权威基线作为 target/);
+});
+
 test('system evolution proposal remains draft without multiple task evidence', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-evolution-'));
   const taskRoot = path.join(temporaryRoot, 'task-runs');

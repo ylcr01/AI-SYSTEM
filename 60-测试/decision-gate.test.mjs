@@ -37,6 +37,8 @@ function gateInput(overrides = {}) {
   };
 }
 
+const AUTHORITY_BASELINE_PATH = '70-文档/10-架构/40-AI软件工程操作系统V1.0权威基线.md';
+
 test('decision gate proceeds without material signals', () => {
   const gate = evaluateDecisionGate(gateInput(), '2026-07-15T00:00:00.000Z');
   assert.equal(gate.decision, 'proceed');
@@ -133,6 +135,154 @@ test('confirmation is bound to the current decision context hash', () => {
     decisionContextHash: gate.decisionContextHash
   });
   assert.equal(approved.resolution.status, 'approved');
+});
+
+test('confirmation is invalid after the normalized environment changes', () => {
+  const input = gateInput({
+    context: {
+      goal: '验证修宪环境绑定',
+      scope: ['70-文档/10-架构'],
+      behaviorChanges: ['升级宪法版本'],
+      targetFiles: [AUTHORITY_BASELINE_PATH],
+      environment: {
+        gitRoot: SYSTEM_ROOT,
+        branch: 'main',
+        head: 'before',
+        authorityId: 'authority-v1',
+        authorityVersion: 'V1.0'
+      }
+    },
+    signals: [{
+      code: 'amendment',
+      kind: 'high-risk',
+      source: 'policy'
+    }],
+    questions: [{ id: 'approve-amendment', question: '是否修宪？' }]
+  });
+  const gate = evaluateDecisionGate(input);
+  const changed = evaluateDecisionGate({
+    ...input,
+    context: {
+      ...input.context,
+      environment: { ...input.context.environment, head: 'after' }
+    }
+  });
+
+  assert.notEqual(changed.decisionContextHash, gate.decisionContextHash);
+  assert.throws(() => resolveDecisionGate(changed, {
+    decision: 'approve',
+    decisionContextHash: gate.decisionContextHash
+  }), /上下文已变更/);
+});
+
+test('authority baseline changes are blocked for normal tasks and confirmed for amendments', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-authority-gate-'));
+  const gateFile = path.join(stateRoot, 'authority.json');
+  const changedGateFile = path.join(stateRoot, 'authority-changed.json');
+  fs.writeFileSync(gateFile, JSON.stringify(gateInput({
+    context: {
+      goal: '修改 V1.0 权威基线',
+      scope: ['70-文档/10-架构'],
+      behaviorChanges: ['调整架构宪法'],
+      targetFiles: [AUTHORITY_BASELINE_PATH]
+    }
+  })));
+  fs.writeFileSync(changedGateFile, JSON.stringify(gateInput({
+    context: {
+      goal: '修改 V1.0 权威基线',
+      scope: ['70-文档/10-架构', '40-脚本'],
+      behaviorChanges: ['调整架构宪法'],
+      targetFiles: [AUTHORITY_BASELINE_PATH]
+    }
+  })));
+
+  const normalStart = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--intent', '普通系统架构实现', '--system-area', 'architecture'
+  ]);
+  assert.equal(normalStart.status, 0, normalStart.stderr);
+  const normalTaskId = JSON.parse(normalStart.stdout).task.taskId;
+  const blocked = run([
+    'gate', '--state-root', stateRoot, '--task-id', normalTaskId, '--gate-file', gateFile
+  ]);
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.equal(JSON.parse(blocked.stdout).task.decisionGate.decision, 'blocked');
+
+  const evolutionStart = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--intent', '自动演化尝试修改权威基线', '--system-area', 'evolution',
+    '--authority-change', 'amendment', '--proposal-id', 'evo-authority-test'
+  ]);
+  assert.equal(evolutionStart.status, 0, evolutionStart.stderr);
+  const evolutionTaskId = JSON.parse(evolutionStart.stdout).task.taskId;
+  const evolutionBlocked = run([
+    'gate', '--state-root', stateRoot, '--task-id', evolutionTaskId, '--gate-file', gateFile
+  ]);
+  assert.equal(evolutionBlocked.status, 0, evolutionBlocked.stderr);
+  const evolutionGate = JSON.parse(evolutionBlocked.stdout).task.decisionGate;
+  assert.equal(evolutionGate.decision, 'blocked');
+  assert.ok(evolutionGate.signals.some((signal) => signal.code === 'authority-baseline-evolution-target'));
+
+  const amendmentStart = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--intent', '用户主动发起独立修宪', '--system-area', 'architecture',
+    '--authority-change', 'amendment'
+  ]);
+  assert.equal(amendmentStart.status, 0, amendmentStart.stderr);
+  const amendmentTaskId = JSON.parse(amendmentStart.stdout).task.taskId;
+  const gated = run([
+    'gate', '--state-root', stateRoot, '--task-id', amendmentTaskId, '--gate-file', gateFile
+  ]);
+  assert.equal(gated.status, 0, gated.stderr);
+  const firstGate = JSON.parse(gated.stdout).task.decisionGate;
+  assert.equal(firstGate.decision, 'confirm');
+  assert.ok(firstGate.context.environment.head);
+  const confirmed = run([
+    'confirm', '--state-root', stateRoot, '--task-id', amendmentTaskId,
+    '--decision-context-hash', firstGate.decisionContextHash, '--decision', 'approve'
+  ]);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  const regated = run([
+    'gate', '--state-root', stateRoot, '--task-id', amendmentTaskId,
+    '--gate-file', changedGateFile
+  ]);
+  assert.equal(regated.status, 0, regated.stderr);
+  assert.equal(JSON.parse(regated.stdout).task.decisionGate.resolution, null);
+});
+
+test('task completion detects authority baseline hash drift from task start', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-authority-finish-'));
+  const gateFile = path.join(stateRoot, 'ordinary.json');
+  fs.writeFileSync(gateFile, JSON.stringify(gateInput({
+    context: {
+      goal: '修改普通生命周期实现',
+      scope: ['40-脚本'],
+      behaviorChanges: [],
+      targetFiles: ['40-脚本/task-lifecycle.mjs']
+    }
+  })));
+  const started = run([
+    'start', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
+    '--intent', '普通生命周期实现', '--system-area', 'lifecycle'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  const taskId = JSON.parse(started.stdout).task.taskId;
+  const gated = run([
+    'gate', '--state-root', stateRoot, '--task-id', taskId, '--gate-file', gateFile
+  ]);
+  assert.equal(gated.status, 0, gated.stderr);
+  assert.equal(JSON.parse(gated.stdout).task.decisionGate.decision, 'proceed');
+
+  const taskPath = path.join(stateRoot, 'task-runs', taskId + '.json');
+  const task = JSON.parse(fs.readFileSync(taskPath, 'utf8'));
+  task.baseline.authority.sha256 = '0'.repeat(64);
+  fs.writeFileSync(taskPath, JSON.stringify(task, null, 2));
+  const finished = run([
+    'finish', '--state-root', stateRoot, '--task-id', taskId,
+    '--status', 'completed', '--knowledge-decision', 'none'
+  ]);
+  assert.equal(finished.status, 1);
+  assert.match(finished.stderr, /普通任务不能修改 V1.0 权威基线/);
 });
 
 test('task lifecycle requires a gate and invalidates approval after context changes', () => {

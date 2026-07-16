@@ -9,7 +9,9 @@ try {
     project: args.project,
     template: args.template,
     intent: args.intent ?? '',
-    cross: Boolean(args.cross)
+    cross: Boolean(args.cross),
+    systemArea: args['system-area'],
+    authorityChange: args['authority-change']
   });
   console.log(JSON.stringify(result, null, 2));
 } catch (error) {

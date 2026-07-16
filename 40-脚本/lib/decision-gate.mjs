@@ -70,7 +70,25 @@ function normalizeContext(value) {
   return {
     goal: assertSafeText(value.goal, 'context.goal'),
     scope: textArray(value.scope, 'context.scope', 100),
-    behaviorChanges: textArray(value.behaviorChanges, 'context.behaviorChanges', 100)
+    behaviorChanges: textArray(value.behaviorChanges, 'context.behaviorChanges', 100),
+    targetFiles: textArray(value.targetFiles, 'context.targetFiles', 100),
+    environment: normalizeEnvironment(value.environment)
+  };
+}
+
+function normalizeEnvironment(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('context.environment 必须是对象');
+  }
+  return {
+    gitRoot: assertSafeText(value.gitRoot, 'context.environment.gitRoot'),
+    branch: optionalText(value.branch, 'context.environment.branch', 500),
+    head: optionalText(value.head, 'context.environment.head', 500),
+    authorityId: optionalText(value.authorityId, 'context.environment.authorityId', 500),
+    authorityVersion: optionalText(value.authorityVersion, 'context.environment.authorityVersion', 500)
   };
 }
 

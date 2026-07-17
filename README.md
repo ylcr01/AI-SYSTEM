@@ -21,10 +21,11 @@
 
     node ./40-脚本/build-context.mjs --cwd D:\path\to\project --intent "修复登录问题"
 
-会修改项目或模板的新用户目标使用正式 V1 生命周期。日常由 AI 按根 `AGENTS.md` 自动执行，顺序固定为：
+会修改项目或模板的新用户目标使用正式 V1 生命周期。日常由 AI 按根 `AGENTS.md` 组织任务内调用；最后的验收必须等待用户明确确认。顺序为：
 
     request-receive → request-decide → baseline-freeze → start
-    → gate → 执行 → finish → 本地 commit → deliver → risk-record → accept
+    → gate → 执行 → finish → 本地 commit → deliver → risk-record
+    → 等待用户明确验收 → accept
 
 正式 `start` 必须复用已接受、已冻结基线的 V1 RootTask；`legacy-start` 只用于启动兼容、历史导入、状态修复和测试。当前命令与边界见 `AGENTS.md`，面向人的流程说明见 `70-文档/20-流程/01-任务运行流程.md`。
 
@@ -50,6 +51,7 @@
 
 ## 我该从哪里开始
 
+- 第一次使用、需要理解当前状态与最终形态，或要查询架构、流程、模板、验证、指标、自我升级、责任、维护和排障：阅读 `70-文档/20-流程/15-AI研发操作系统用户架构与维护手册.md`。该手册是说明和导航，不是新的执行权威源。
 - 修改、移动、新增或替换模板：阅读 `70-文档/20-流程/10-模板维护与项目接入操作手册.md`。
 - 引入真实项目、登记 Web/App/Server 模块并绑定模板：阅读同一操作手册的“引入一个真实项目”。
 - 判断哪些由系统自动完成、哪些必须手动维护或确认：阅读 `70-文档/20-流程/11-自动与手动维护责任清单.md`。

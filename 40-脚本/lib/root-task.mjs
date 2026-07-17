@@ -10,6 +10,10 @@ import { assertTaskId } from './knowledge-gate.mjs';
 import { runGit, SYSTEM_ROOT } from './registry.mjs';
 import { readServiceScopes } from './service-scope.mjs';
 import { readTaskRun } from './task-run-store.mjs';
+import {
+  assertTaskWorktreeLease,
+  releaseTaskWorktreeLease
+} from './worktree-lease.mjs';
 
 export const LEGACY_CONTRACT_VERSION = 'legacy/unavailable';
 
@@ -965,9 +969,8 @@ export function recordDelivery(options = {}) {
   const taskId = assertTaskId(options.taskId);
   const task = readTaskRun({ stateRoot, taskId }).task;
   const rootTaskId = assertRootTaskId(task.rootTaskId);
-  recordTaskRunOutcome({ stateRoot, rootTaskId, taskId });
-  const current = readRootTask({ stateRoot, rootTaskId });
   const evidenceReference = normalizeSourceReference(options.evidenceReference);
+  let current = readRootTask({ stateRoot, rootTaskId });
   const formalV1 = current.rootTask.versions.metricContractVersion === 'V1.0'
     && current.rootTask.versions.statisticalDefinitionVersion === 'V1.0';
   const existing = current.rootTask.outcome.deliveries.find((item) => item.taskId === taskId);
@@ -975,8 +978,17 @@ export function recordDelivery(options = {}) {
     if (existing.evidenceReference !== evidenceReference) {
       throw new Error('同一 TaskRun 的正式交付事件不能重置');
     }
-    return { ...current, idempotent: true };
+    const leaseRelease = releaseTaskWorktreeLease(task, {
+      stateRoot,
+      reason: 'delivery-recorded',
+      evidenceReference: 'root-task:delivery:' + taskId,
+      metadata: { deliveryEventId: existing.eventId }
+    });
+    return { ...current, leaseRelease, idempotent: true };
   }
+  assertTaskWorktreeLease(task, { stateRoot });
+  recordTaskRunOutcome({ stateRoot, rootTaskId, taskId });
+  current = readRootTask({ stateRoot, rootTaskId });
   const checks = task.execution?.checkSummary;
   if (task.status !== 'completed'
     || !Number.isInteger(checks?.total)
@@ -985,12 +997,25 @@ export function recordDelivery(options = {}) {
     throw new Error('正式交付需要已完成 TaskRun 和至少一项全部通过的检查');
   }
   const artifact = formalV1 ? deliveryArtifact(task, evidenceReference) : null;
-  appendEvent(stateRoot, rootTaskId, 'delivery.recorded', {
+  const deliveryEvent = appendEvent(stateRoot, rootTaskId, 'delivery.recorded', {
     taskId,
     evidenceReference,
     artifact
   });
-  return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+  let leaseRelease;
+  try {
+    leaseRelease = releaseTaskWorktreeLease(task, {
+      stateRoot,
+      reason: 'delivery-recorded',
+      evidenceReference: 'root-task:delivery:' + taskId,
+      metadata: { deliveryEventId: deliveryEvent.eventId }
+    });
+  } catch (error) {
+    throw new Error('正式交付已记录，但工作树租约释放失败: ' + error.message, {
+      cause: error
+    });
+  }
+  return { ...readRootTask({ stateRoot, rootTaskId }), leaseRelease, idempotent: false };
 }
 
 export function recordAcceptance(options = {}) {

@@ -31,6 +31,14 @@ import {
   taskRunEventDirectory,
   taskRunViewPath
 } from './task-run-store.mjs';
+import {
+  acquireWorktreeLease,
+  assertTaskWorktreeLease,
+  inspectWorktreeLeaseHistory,
+  inspectWorktreeLease,
+  releaseTaskWorktreeLease,
+  releaseWorktreeLease
+} from './worktree-lease.mjs';
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
 const LEGACY_COMPATIBILITY_REASONS = new Set([
@@ -755,6 +763,53 @@ export function checkSummary(checks) {
   };
 }
 
+function comparablePath(value) {
+  let normalized = path.normalize(value).replaceAll('\\', '/');
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1);
+  }
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function taskStateLeaseGeneration(stateRoot, taskId, worktreeLease) {
+  const eventFile = path.join(taskRunEventDirectory(stateRoot, taskId), '000001.json');
+  if (!fs.existsSync(eventFile)) {
+    return 'unknown';
+  }
+  try {
+    const event = JSON.parse(fs.readFileSync(eventFile, 'utf8'));
+    const { eventHash, ...unsignedEvent } = event;
+    const task = event?.eventType === 'task.created' ? event.data?.task : null;
+    const binding = task?.coordination?.worktreeLease;
+    const validEvent = event?.schemaVersion === 1
+      && event?.sequence === 1
+      && event?.taskId === taskId
+      && event?.previousEventHash === null
+      && /^[a-f0-9]{64}$/.test(eventHash ?? '')
+      && crypto.createHash('sha256').update(JSON.stringify(unsignedEvent)).digest('hex') === eventHash;
+    const validBinding = task?.schemaVersion >= 6
+      && task?.taskId === taskId
+      && typeof task?.rootTaskId === 'string'
+      && task?.coordination?.schemaVersion === 1
+      && task?.coordination?.mode === 'formal-worktree-lease'
+      && /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
+        .test(binding?.leaseId ?? '')
+      && /^[a-f0-9]{64}$/.test(binding?.ownerRecordHash ?? '')
+      && comparablePath(binding?.stateRoot ?? '') === comparablePath(worktreeLease.lease.stateRoot)
+      && /^[a-f0-9]{64}$/.test(binding?.worktree?.identityHash ?? '');
+    if (!validEvent || !validBinding) {
+      return 'unknown';
+    }
+    const own = task.rootTaskId === worktreeLease.lease.rootTaskId
+      && binding?.leaseId === worktreeLease.lease.leaseId
+      && binding?.ownerRecordHash === worktreeLease.lease.recordHash
+      && binding?.worktree?.identityHash === worktreeLease.identity.identityHash;
+    return own ? 'own' : 'other';
+  } catch {
+    return 'unknown';
+  }
+}
+
 export function startTask(options = {}) {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
@@ -795,102 +850,157 @@ export function startTask(options = {}) {
     systemArea: options.systemArea,
     authorityChange: options.authorityChange
   });
-  const git = captureGit(context.context.gitRoot);
-  if (legacyCompatibility === null
-    && (git.confidence !== 'actual' || !git.head || git.dirty !== false)) {
-    throw new Error('正式 V1.0 TaskRun 必须在干净且可验证的 Git 工作树中启动');
-  }
-  const initialTree = captureRepositoryTree(git.root, git.head);
-  git.worktreeTree = initialTree?.treeHash ?? null;
-  git.indexTree = initialTree?.indexTreeHash ?? null;
-  const taskType = options.taskType ?? derivedTaskType(context);
-  const instructionFiles = [
-    ...context.filesToRead,
-    ...context.skills.map((skill) => skill.absolutePath),
-    ...listFiles(path.join(SYSTEM_ROOT, '50-检查规则'))
-  ];
-  const now = new Date().toISOString();
-  const baselineAuthority = captureAuthoritySnapshot(context.context.gitRoot);
-  const baselineFiles = captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT]);
-  const createdRootTask = legacyCompatibility !== null && !options.rootTaskId;
-  if (!rootTask) {
-    rootTask = createRootTask({ stateRoot, summary: options.intent ?? '' }).rootTask;
-  }
-  const task = {
-    schemaVersion: 5,
-    taskId,
-    rootTaskId: rootTask.rootTaskId,
-    contractBinding: {
-      ...rootTask.versions,
-      confidence: 'actual'
-    },
-    compatibility: legacyCompatibility === null ? null : {
-      mode: 'legacy',
-      reason: legacyCompatibility,
-      metricExcluded: true
-    },
-    status: 'running',
-    variant: options.variant ?? 'baseline',
-    startedAt: now,
-    finishedAt: null,
-    intentSummary: options.intent ?? '',
-    classification: {
-      taskType: measurement(taskType, options.taskType ? 'reported' : 'derived'),
-      risk: measurement(options.risk ?? null, options.risk ? 'reported' : 'unavailable'),
-      complexity: measurement(options.complexity ?? null, options.complexity ? 'reported' : 'unavailable')
-    },
-    evolution: {
-      proposalId: options.proposalId ?? null
-    },
-    decisionGate: emptyDecisionGate(),
-    context,
-    baseline: {
-      git,
-      authority: baselineAuthority,
-      files: baselineFiles
-    },
-    execution: {
-      finalGit: null,
-      changedFiles: [],
-      checks: null,
-      checkProvenance: 'none',
-      checkSummary: checkSummary(null),
-      verificationSnapshot: null
-    },
-    observability: {
-      turnId: null,
-      reportPath: null,
-      durationMs: measurement(),
-      providerTokens: measurement()
-    },
-    outcome: {
-      firstPass: measurement(),
-      reworkCount: measurement(),
-      userCorrections: measurement(),
-      durationMs: measurement()
-    },
-    knowledge: {
-      decision: null,
-      scope: null,
-      note: null,
-      confidence: 'unavailable',
-      evidence: []
-    },
-    evidence: [{
-      type: 'root-task',
+  const worktreeLease = legacyCompatibility === null
+    ? acquireWorktreeLease({
+      cwd: context.context.gitRoot,
+      taskId,
       rootTaskId: rootTask.rootTaskId,
-      confidence: 'actual'
-    }]
-  };
+      stateRoot
+    })
+    : null;
+  let task = null;
+  let createdRootTask = false;
+  let rootLinked = false;
   try {
+    const git = captureGit(context.context.gitRoot);
+    if (legacyCompatibility === null
+      && (git.confidence !== 'actual' || !git.head || git.dirty !== false)) {
+      throw new Error('正式 V1.0 TaskRun 必须在干净且可验证的 Git 工作树中启动');
+    }
+    const initialTree = captureRepositoryTree(git.root, git.head);
+    git.worktreeTree = initialTree?.treeHash ?? null;
+    git.indexTree = initialTree?.indexTreeHash ?? null;
+    const taskType = options.taskType ?? derivedTaskType(context);
+    const instructionFiles = [
+      ...context.filesToRead,
+      ...context.skills.map((skill) => skill.absolutePath),
+      ...listFiles(path.join(SYSTEM_ROOT, '50-检查规则'))
+    ];
+    const now = new Date().toISOString();
+    const baselineAuthority = captureAuthoritySnapshot(context.context.gitRoot);
+    const baselineFiles = captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT]);
+    createdRootTask = legacyCompatibility !== null && !options.rootTaskId;
+    if (!rootTask) {
+      rootTask = createRootTask({ stateRoot, summary: options.intent ?? '' }).rootTask;
+    }
+    task = {
+      schemaVersion: legacyCompatibility === null ? 6 : 5,
+      taskId,
+      rootTaskId: rootTask.rootTaskId,
+      contractBinding: {
+        ...rootTask.versions,
+        confidence: 'actual'
+      },
+      compatibility: legacyCompatibility === null ? null : {
+        mode: 'legacy',
+        reason: legacyCompatibility,
+        metricExcluded: true
+      },
+      ...(worktreeLease ? {
+        coordination: {
+          schemaVersion: 1,
+          mode: 'formal-worktree-lease',
+          worktreeLease: worktreeLease.binding
+        }
+      } : {}),
+      status: 'running',
+      variant: options.variant ?? 'baseline',
+      startedAt: now,
+      finishedAt: null,
+      intentSummary: options.intent ?? '',
+      classification: {
+        taskType: measurement(taskType, options.taskType ? 'reported' : 'derived'),
+        risk: measurement(options.risk ?? null, options.risk ? 'reported' : 'unavailable'),
+        complexity: measurement(options.complexity ?? null, options.complexity ? 'reported' : 'unavailable')
+      },
+      evolution: {
+        proposalId: options.proposalId ?? null
+      },
+      decisionGate: emptyDecisionGate(),
+      context,
+      baseline: {
+        git,
+        authority: baselineAuthority,
+        files: baselineFiles
+      },
+      execution: {
+        finalGit: null,
+        changedFiles: [],
+        checks: null,
+        checkProvenance: 'none',
+        checkSummary: checkSummary(null),
+        verificationSnapshot: null
+      },
+      observability: {
+        turnId: null,
+        reportPath: null,
+        durationMs: measurement(),
+        providerTokens: measurement()
+      },
+      outcome: {
+        firstPass: measurement(),
+        reworkCount: measurement(),
+        userCorrections: measurement(),
+        durationMs: measurement()
+      },
+      knowledge: {
+        decision: null,
+        scope: null,
+        note: null,
+        confidence: 'unavailable',
+        evidence: []
+      },
+      evidence: [{
+        type: 'root-task',
+        rootTaskId: rootTask.rootTaskId,
+        confidence: 'actual'
+      }]
+    };
+    assertTaskWorktreeLease(task, { stateRoot });
     writeTask(filePath, task, 'task.created');
+    assertTaskWorktreeLease(task, { stateRoot });
     linkTaskRun({ stateRoot, rootTaskId: rootTask.rootTaskId, taskId });
+    rootLinked = true;
+    return { task, filePath, stateRoot };
   } catch (error) {
     const cleanupErrors = [];
     let taskRollbackSucceeded = true;
-    if (fs.existsSync(filePath) || fs.existsSync(taskRunEventDirectory(stateRoot, taskId))) {
+    const taskStateExists = fs.existsSync(filePath)
+      || fs.existsSync(taskRunEventDirectory(stateRoot, taskId));
+    const taskStateGeneration = taskStateExists && worktreeLease
+      ? taskStateLeaseGeneration(stateRoot, taskId, worktreeLease)
+      : null;
+    const ownTaskState = taskStateExists && (!worktreeLease || taskStateGeneration === 'own');
+    if (taskStateExists) {
+      let rootLinkKnown = false;
+      if (rootTask) {
+        try {
+          rootLinked = readRootTask({ stateRoot, rootTaskId: rootTask.rootTaskId })
+            .rootTask.taskRunIds.includes(taskId);
+          rootLinkKnown = true;
+        } catch (cleanupError) {
+          cleanupErrors.push('RootTask 关联状态无法确认: ' + cleanupError.message);
+        }
+      }
+      if (worktreeLease && taskStateGeneration === 'unknown') {
+        taskRollbackSucceeded = false;
+        cleanupErrors.push(
+          'TaskRun 首事件的 owner 代际无法验证；保留工作树租约并要求独立 state-repair'
+        );
+      }
       try {
-        removeNewTaskRun({ stateRoot, taskId });
+        if (ownTaskState && !rootLinked && rootLinkKnown) {
+          if (worktreeLease) {
+            taskRollbackSucceeded = false;
+            cleanupErrors.push(
+              '正式 TaskRun 首事件已持久化；为避免并发删除事件，保留租约并要求独立 state-repair'
+            );
+          } else {
+            removeNewTaskRun({ stateRoot, taskId });
+          }
+        } else if (ownTaskState) {
+          taskRollbackSucceeded = false;
+        }
       } catch (cleanupError) {
         taskRollbackSucceeded = false;
         cleanupErrors.push(cleanupError.message);
@@ -907,6 +1017,35 @@ export function startTask(options = {}) {
         cleanupErrors.push(cleanupError.message);
       }
     }
+    const remainingTaskState = fs.existsSync(filePath)
+      || fs.existsSync(taskRunEventDirectory(stateRoot, taskId));
+    const remainingTaskGeneration = remainingTaskState && worktreeLease
+      ? taskStateLeaseGeneration(stateRoot, taskId, worktreeLease)
+      : null;
+    const ownTaskStateRemains = worktreeLease
+      ? remainingTaskState && remainingTaskGeneration !== 'other'
+      : remainingTaskState;
+    if (worktreeLease && !ownTaskStateRemains && !(rootLinked && ownTaskState)) {
+      try {
+        releaseWorktreeLease({
+          identity: worktreeLease.identity,
+          leaseId: worktreeLease.lease.leaseId,
+          ownerRecordHash: worktreeLease.lease.recordHash,
+          taskId,
+          rootTaskId: worktreeLease.lease.rootTaskId,
+          stateRoot: worktreeLease.lease.stateRoot,
+          identityHash: worktreeLease.identity.identityHash,
+          reason: 'start-rollback',
+          evidenceReference: 'lifecycle:start-rollback',
+          metadata: {
+            errorCode: error.code ?? null,
+            taskStateRemoved: true
+          }
+        });
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError.message);
+      }
+    }
     if (cleanupErrors.length > 0) {
       throw new Error(error.message + '；创建回滚失败：' + cleanupErrors.join('；'), {
         cause: error
@@ -914,7 +1053,6 @@ export function startTask(options = {}) {
     }
     throw error;
   }
-  return { task, filePath, stateRoot };
 }
 
 export function gateTask(options = {}) {
@@ -925,6 +1063,7 @@ export function gateTask(options = {}) {
   const filePath = taskPath(stateRoot, options.taskId);
   const task = readTask(filePath);
   assertTaskIsMutable(task);
+  assertTaskWorktreeLease(task, { stateRoot });
   const previousGate = task.decisionGate;
   const decisionGate = evaluateDecisionGate(authorityGateInput(task, options.gate));
   if (previousGate?.decisionContextHash === decisionGate.decisionContextHash) {
@@ -944,6 +1083,7 @@ export function confirmTask(options = {}) {
   const filePath = taskPath(stateRoot, options.taskId);
   const task = readTask(filePath);
   assertTaskIsMutable(task);
+  assertTaskWorktreeLease(task, { stateRoot });
   task.decisionGate = resolveDecisionGate(task.decisionGate, {
     decision: options.decision,
     decisionContextHash: options.decisionContextHash,
@@ -951,6 +1091,21 @@ export function confirmTask(options = {}) {
   });
   writeTask(filePath, task, 'decision-gate.resolved');
   return { task, filePath, stateRoot };
+}
+
+function releaseTerminalTaskLease(task, stateRoot) {
+  if (task.status === 'completed') {
+    return null;
+  }
+  return releaseTaskWorktreeLease(task, {
+    stateRoot,
+    reason: 'task-terminal',
+    evidenceReference: 'task-run:' + task.taskId + ':terminal',
+    metadata: {
+      status: task.status,
+      finishedAt: task.finishedAt
+    }
+  });
 }
 
 function finishTaskLocked(options = {}) {
@@ -968,17 +1123,37 @@ function finishTaskLocked(options = {}) {
     if (task.status !== status) {
       throw new Error('TaskRun 已以不同状态完成: ' + task.status);
     }
+    let leaseRelease = null;
+    if (task.status === 'completed') {
+      const root = task.rootTaskId
+        ? readRootTask({ stateRoot, rootTaskId: task.rootTaskId }).rootTask
+        : null;
+      const delivery = root?.outcome.deliveries.find((item) => item.taskId === task.taskId);
+      if (delivery) {
+        leaseRelease = releaseTaskWorktreeLease(task, {
+          stateRoot,
+          reason: 'delivery-recorded',
+          evidenceReference: 'root-task:delivery:' + task.taskId,
+          metadata: { deliveryEventId: delivery.eventId }
+        });
+      } else {
+        assertTaskWorktreeLease(task, { stateRoot });
+      }
+    }
     const rootOutcome = task.rootTaskId
       ? recordTaskRunOutcome({ stateRoot, rootTaskId: task.rootTaskId, taskId: task.taskId })
       : null;
+    leaseRelease ??= releaseTerminalTaskLease(task, stateRoot);
     return {
       task,
       filePath,
       stateRoot,
       rootOutcomeRecorded: rootOutcome ? !rootOutcome.idempotent : false,
+      leaseRelease,
       idempotent: true
     };
   }
+  assertTaskWorktreeLease(task, { stateRoot });
   assertDecisionGateAllowsCompletion(task, status);
   assertAuthorityBaselineCompletion(task, status);
   if (status === 'completed' && options.checksFile) {
@@ -1143,12 +1318,14 @@ function finishTaskLocked(options = {}) {
   const rootOutcome = task.rootTaskId
     ? recordTaskRunOutcome({ stateRoot, rootTaskId: task.rootTaskId, taskId: task.taskId })
     : null;
+  const leaseRelease = releaseTerminalTaskLease(task, stateRoot);
   return {
     task,
     filePath,
     stateRoot,
     outcomeAppended: appended.appended,
     rootOutcomeRecorded: rootOutcome ? !rootOutcome.idempotent : false,
+    leaseRelease,
     idempotent: false
   };
 }
@@ -1177,4 +1354,197 @@ export function showTask(options = {}) {
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
   const filePath = taskPath(stateRoot, options.taskId);
   return { task: readTask(filePath), filePath, stateRoot };
+}
+
+function normalizeLeaseRecoveryEvidence(value) {
+  if (!/^[a-z0-9][a-z0-9._:/#-]{0,255}$/i.test(value ?? '')) {
+    throw new Error('工作树租约恢复 evidence-ref 格式无效');
+  }
+  return value;
+}
+
+function assertLeaseOwnerProcessStopped(owner) {
+  if (owner.diagnosticOwner.hostname !== os.hostname()) {
+    throw new Error('启动孤儿恢复只能核验本机 owner 进程，主机名不一致时失败关闭');
+  }
+  try {
+    process.kill(owner.diagnosticOwner.pid, 0);
+  } catch (error) {
+    if (error?.code === 'ESRCH') {
+      return;
+    }
+    throw new Error('无法证明工作树租约 owner 进程已经停止');
+  }
+  throw new Error('工作树租约 owner 进程仍在运行，不能执行启动孤儿恢复');
+}
+
+export function showWorktreeLease(options = {}) {
+  const current = inspectWorktreeLease({ cwd: options.cwd });
+  return {
+    schemaVersion: 1,
+    status: current.status,
+    identity: current.identity,
+    lease: current.lease,
+    release: current.release,
+    activeDirectory: current.paths.activeDirectory
+  };
+}
+
+export function recoverWorktreeLease(options = {}) {
+  if (options.confirmed !== true) {
+    throw new Error('工作树租约恢复必须显式传入 --confirm-recovery true');
+  }
+  const evidenceReference = normalizeLeaseRecoveryEvidence(options.evidenceReference);
+  const current = inspectWorktreeLease({ cwd: options.cwd });
+  const expected = {
+    leaseId: options.expectedLeaseId,
+    ownerRecordHash: options.expectedRecordHash,
+    taskId: options.taskId,
+    rootTaskId: options.rootTaskId,
+    stateRoot: current.lease?.stateRoot,
+    identityHash: current.identity.identityHash
+  };
+  const completedRecovery = () => {
+    const history = inspectWorktreeLeaseHistory({
+      identity: current.identity,
+      ...expected,
+      stateRoot: undefined
+    });
+    if (!history) {
+      return null;
+    }
+    if (history.release.metadata?.recoveryEvidenceReference !== evidenceReference) {
+      throw new Error('没有与预期证据匹配的工作树租约恢复历史');
+    }
+    return {
+      ...showWorktreeLease({ cwd: options.cwd }),
+      recovery: {
+        released: false,
+        idempotent: true,
+        reason: 'already-released',
+        owner: history.owner,
+        release: history.release,
+        historyDirectory: history.historyDirectory,
+        manualEvidenceRecorded: true,
+        supersededByLifecycle: false
+      }
+    };
+  };
+  const historicalRecovery = completedRecovery();
+  if (historicalRecovery) {
+    return historicalRecovery;
+  }
+  if (current.status === 'available') {
+    const racedRecovery = completedRecovery();
+    if (racedRecovery) {
+      return racedRecovery;
+    }
+    throw new Error('没有与预期证据匹配的工作树租约恢复历史');
+  }
+  if (current.status === 'releasing') {
+    const owner = current.lease;
+    if (owner.leaseId !== options.expectedLeaseId
+      || owner.taskId !== options.taskId
+      || owner.rootTaskId !== options.rootTaskId
+      || owner.recordHash !== options.expectedRecordHash) {
+      const racedRecovery = completedRecovery();
+      if (racedRecovery) {
+        return racedRecovery;
+      }
+      throw new Error('工作树租约恢复预期的 taskId、rootTaskId、leaseId 或 recordHash 不匹配');
+    }
+    throw new Error('工作树租约已经提交原生命周期释放记录；请重试原 finish/deliver，或由下一次正式 start 完成归档');
+  }
+  const owner = current.lease;
+  if (owner.leaseId !== options.expectedLeaseId
+    || owner.taskId !== options.taskId
+    || owner.rootTaskId !== options.rootTaskId
+    || owner.recordHash !== options.expectedRecordHash) {
+    const racedRecovery = completedRecovery();
+    if (racedRecovery) {
+      return racedRecovery;
+    }
+    throw new Error('工作树租约恢复预期的 taskId、rootTaskId、leaseId 或 recordHash 不匹配');
+  }
+  const git = captureGit(current.identity.worktreeRoot);
+  if (git.confidence !== 'actual' || !git.head || git.dirty !== false) {
+    throw new Error('工作树租约恢复只允许在干净且可验证的 Git 工作树执行');
+  }
+  const root = readRootTask({ stateRoot: owner.stateRoot, rootTaskId: owner.rootTaskId }).rootTask;
+  const linked = root.taskRunIds.includes(owner.taskId);
+  const viewExists = fs.existsSync(taskRunViewPath(owner.stateRoot, owner.taskId));
+  const eventsExist = fs.existsSync(taskRunEventDirectory(owner.stateRoot, owner.taskId));
+  let disposition;
+  let task = null;
+  let deliveryEventId = null;
+  let releaseReason;
+  let releaseEvidenceReference;
+  if (!viewExists && !eventsExist) {
+    if (linked || options.ownerInactiveConfirmed !== true) {
+      throw new Error('启动孤儿恢复要求 RootTask 未关联该 TaskRun，并显式确认 owner 已停止');
+    }
+    assertLeaseOwnerProcessStopped(owner);
+    disposition = 'start-orphan-before-task-created';
+    releaseReason = 'start-rollback';
+    releaseEvidenceReference = 'lifecycle:start-rollback';
+  } else {
+    const stored = readTaskRun({ stateRoot: owner.stateRoot, taskId: owner.taskId });
+    task = stored.task;
+    assertTaskWorktreeLease(task, { stateRoot: owner.stateRoot });
+    if (task.status === 'running') {
+      const initialOnly = stored.events.length === 1
+        && stored.events[0].eventType === 'task.created';
+      if (initialOnly && !linked) {
+        throw new Error('task.created 已持久化但 RootTask 未关联；普通恢复不得并发删除事件，请建立独立 state-repair 任务');
+      }
+      throw new Error('运行中的正式 TaskRun 不能恢复租约；请先正常取消');
+    } else if (['failed', 'blocked', 'cancelled'].includes(task.status)) {
+      const recorded = root.outcome.taskRuns.results.find((item) => (
+        item.taskId === task.taskId
+        && item.status === task.status
+        && item.finishedAt === task.finishedAt
+      ));
+      if (!linked || !recorded) {
+        throw new Error('非 completed 终态尚未完整记录到 RootTask，必须重试 finish');
+      }
+      disposition = 'terminal-outcome-recorded';
+      releaseReason = 'task-terminal';
+      releaseEvidenceReference = 'task-run:' + task.taskId + ':terminal';
+    } else if (task.status === 'completed') {
+      const delivery = root.outcome.deliveries.find((item) => item.taskId === task.taskId);
+      if (!linked || !delivery) {
+        throw new Error('completed TaskRun 尚未正式交付，必须重试 deliver');
+      }
+      disposition = 'completed-delivery-recorded';
+      deliveryEventId = delivery.eventId;
+      releaseReason = 'delivery-recorded';
+      releaseEvidenceReference = 'root-task:delivery:' + task.taskId;
+    } else {
+      throw new Error('工作树租约 owner TaskRun 状态未知，恢复失败关闭');
+    }
+  }
+  const recovery = releaseWorktreeLease({
+    identity: current.identity,
+    ...expected,
+    reason: releaseReason,
+    evidenceReference: releaseEvidenceReference,
+    metadata: {
+      disposition,
+      recoveryEvidenceReference: evidenceReference,
+      taskStatus: task?.status ?? null,
+      deliveryEventId,
+      gitHead: git.head,
+      worktreeClean: true
+    }
+  });
+  const manualEvidenceRecorded = recovery.release.metadata?.recoveryEvidenceReference
+    === evidenceReference;
+  return {
+    ...showWorktreeLease({ cwd: options.cwd }),
+    recovery: {
+      ...recovery,
+      manualEvidenceRecorded,
+      supersededByLifecycle: !manualEvidenceRecorded
+    }
+  };
 }

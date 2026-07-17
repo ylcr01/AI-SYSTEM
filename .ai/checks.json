@@ -19,6 +19,7 @@
       "required": true,
       "impacts": [
         ".gitignore",
+        ".ai/checks.json",
         "AGENTS.md",
         "README.md",
         "10-注册表/",
@@ -140,10 +141,32 @@
       ]
     },
     {
+      "name": "worktree-lease-tests",
+      "command": "node",
+      "args": [
+        "--test",
+        "60-测试/worktree-lease.test.mjs"
+      ],
+      "profiles": [
+        "standard"
+      ],
+      "sideEffect": "none",
+      "required": false,
+      "impacts": [
+        "40-脚本/lib/worktree-lease.mjs",
+        "40-脚本/lib/task-run-store.mjs",
+        "40-脚本/lib/task-run.mjs",
+        "40-脚本/lib/root-task.mjs",
+        "40-脚本/task-lifecycle.mjs",
+        "60-测试/worktree-lease.test.mjs"
+      ]
+    },
+    {
       "name": "system-full-tests",
       "command": "node",
       "args": [
-        "--test"
+        "--test",
+        "--test-concurrency=2"
       ],
       "profiles": [
         "full",

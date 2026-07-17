@@ -26,7 +26,15 @@ import {
   readServiceScopes
 } from './lib/service-scope.mjs';
 import { buildMetricReport } from './lib/metric-report.mjs';
-import { confirmTask, finishTask, gateTask, showTask, startTask } from './lib/task-run.mjs';
+import {
+  confirmTask,
+  finishTask,
+  gateTask,
+  recoverWorktreeLease,
+  showTask,
+  showWorktreeLease,
+  startTask
+} from './lib/task-run.mjs';
 
 const args = parseArgs(process.argv.slice(2));
 const command = args._[0];
@@ -159,6 +167,8 @@ function printHelp() {
   console.log(`用法:
   node ./40-脚本/task-lifecycle.mjs start --root-task-id <id> --cwd <path> --intent <summary> [--scope-registry <path>] [--system-area <area>] [--authority-change read-only|amendment] [--proposal-id <evo-id>]
   node ./40-脚本/task-lifecycle.mjs legacy-start --compatibility-reason bootstrap|historical-import|state-repair|test --cwd <path> --intent <summary>
+  node ./40-脚本/task-lifecycle.mjs lease-show --cwd <path>
+  node ./40-脚本/task-lifecycle.mjs lease-recover --cwd <path> --task-id <id> --root-task-id <id> --expected-lease-id <uuid> --expected-record-hash <sha256> --evidence-ref <ref> --confirm-recovery true [--owner-inactive-confirmed true]
   node ./40-脚本/task-lifecycle.mjs root-create --intent <summary> --source-ref <ref> --content-hash <sha256>
   node ./40-脚本/task-lifecycle.mjs root-show --root-task-id <id>
   node ./40-脚本/task-lifecycle.mjs baseline-freeze --root-task-id <id> --scope-hash <sha256> --acceptance-hash <sha256> --budget-ms <integer> --budget-source user-agreed|cohort-baseline --evidence-ref <ref>
@@ -358,6 +368,19 @@ try {
       residualRiskEventId: optionalString('residual-risk-event-id'),
       noUnauthorizedSideEffects: optionalBoolean('no-unauthorized-side-effects'),
       noBusinessAmbiguity: optionalBoolean('no-business-ambiguity')
+    });
+  } else if (command === 'lease-show') {
+    result = showWorktreeLease({ cwd: required('cwd') });
+  } else if (command === 'lease-recover') {
+    result = recoverWorktreeLease({
+      cwd: required('cwd'),
+      taskId: required('task-id'),
+      rootTaskId: required('root-task-id'),
+      expectedLeaseId: required('expected-lease-id'),
+      expectedRecordHash: required('expected-record-hash'),
+      evidenceReference: required('evidence-ref'),
+      confirmed: optionalBoolean('confirm-recovery'),
+      ownerInactiveConfirmed: optionalBoolean('owner-inactive-confirmed')
     });
   } else if (command === 'start' || command === 'legacy-start') {
     result = startTask({

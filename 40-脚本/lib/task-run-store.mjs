@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+
+import { atomicWriteFile } from './atomic-file.mjs';
+import { createGenerationLockManager } from './generation-lock.mjs';
 
 const TASK_ID_PATTERN = /^task-[a-z0-9][a-z0-9._-]{0,127}$/i;
 const EVENT_TYPES = new Set([
@@ -30,10 +32,6 @@ const EVENT_PATCH_KEYS = new Map([
   ['observability.linked', new Set(['observability', 'evidence'])]
 ]);
 const MINIMUM_CREATED_SCHEMA_VERSION = 4;
-const DEFAULT_LOCK_TIMEOUT_MS = 60000;
-const LOCK_POLL_INTERVAL_MS = 25;
-const LOCK_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
-const LOCK_OWNER_FILE = 'owner.json';
 
 function resolveStateRoot(value) {
   return path.resolve(value);
@@ -54,327 +52,34 @@ export function taskRunEventDirectory(stateRoot, taskId) {
   return path.join(resolveStateRoot(stateRoot), 'task-run-events', assertTaskId(taskId));
 }
 
+const taskRunLockManager = createGenerationLockManager({
+  label: 'TaskRun',
+  directoryName: 'task-run-locks',
+  lockKind: 'task-run-mutation',
+  idKey: 'taskId',
+  idPattern: TASK_ID_PATTERN,
+  ownerSchemaVersion: 2,
+  hashContext: 'ai-rd-os-task-run-lock-owner-v2\0',
+  defaultTimeoutMs: 60000,
+  maximumTimeoutMs: 60000,
+  acceptLegacyOwner: (owner) => owner.schemaVersion === 1,
+  legacyAcquireError: '发现旧版 TaskRun 文件锁；普通取得路径拒绝并发迁移，请在静默窗口执行 state-repair'
+});
+
 export function taskRunLockPath(stateRoot, taskId) {
-  return path.join(resolveStateRoot(stateRoot), 'task-run-locks', assertTaskId(taskId) + '.lock');
-}
-
-function taskRunLockRecordDirectory(stateRoot, taskId) {
-  return path.join(
-    resolveStateRoot(stateRoot),
-    'task-run-locks',
-    '.records',
-    assertTaskId(taskId)
-  );
-}
-
-function taskRunLockPendingDirectory(stateRoot, taskId) {
-  return path.join(taskRunLockRecordDirectory(stateRoot, taskId), 'pending');
-}
-
-function taskRunLockHistoryDirectory(stateRoot, taskId) {
-  return path.join(taskRunLockRecordDirectory(stateRoot, taskId), 'history');
-}
-
-function waitForLock() {
-  Atomics.wait(LOCK_WAIT_BUFFER, 0, 0, LOCK_POLL_INTERVAL_MS);
-}
-
-function lockRecordHash(record) {
-  const { recordHash, ...unsigned } = record;
-  return crypto.createHash('sha256')
-    .update('ai-rd-os-task-run-lock-owner-v2\0')
-    .update(JSON.stringify(unsigned))
-    .digest('hex');
-}
-
-function validateLockRecord(lock) {
-  if (!lock || typeof lock !== 'object' || Array.isArray(lock)
-    || !Number.isInteger(lock.pid)
-    || lock.pid < 1
-    || typeof lock.token !== 'string'
-    || lock.token.length < 1
-    || !Number.isFinite(Date.parse(lock.acquiredAt))) {
-    return null;
-  }
-  if (lock.schemaVersion === 1) {
-    return lock;
-  }
-  if (lock.schemaVersion !== 2
-    || lock.lockKind !== 'task-run-mutation'
-    || !TASK_ID_PATTERN.test(lock.taskId ?? '')
-    || typeof lock.stateRoot !== 'string'
-    || !path.isAbsolute(lock.stateRoot)
-    || typeof lock.hostname !== 'string'
-    || lock.hostname.length < 1
-    || !/^[a-f0-9]{64}$/.test(lock.recordHash ?? '')
-    || lockRecordHash(lock) !== lock.recordHash) {
-    return null;
-  }
-  return lock;
-}
-
-function readLock(filePath) {
-  try {
-    const stat = fs.lstatSync(filePath);
-    let content;
-    let storage;
-    if (stat.isDirectory()) {
-      const entries = fs.readdirSync(filePath).sort();
-      if (entries.length !== 1 || entries[0] !== LOCK_OWNER_FILE) {
-        return { status: 'corrupt', lock: null, storage: 'directory' };
-      }
-      content = fs.readFileSync(path.join(filePath, LOCK_OWNER_FILE), 'utf8');
-      storage = 'directory';
-    } else if (stat.isFile()) {
-      content = fs.readFileSync(filePath, 'utf8');
-      storage = 'legacy-file';
-    } else {
-      return { status: 'corrupt', lock: null, storage: 'unsupported' };
-    }
-    const lock = validateLockRecord(JSON.parse(content));
-    return lock
-      ? { status: 'active', lock, storage }
-      : { status: 'corrupt', lock: null, storage };
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return { status: 'missing', lock: null, storage: null };
-    }
-    return { status: 'corrupt', lock: null, storage: null };
-  }
-}
-
-function processIsAlive(lock) {
-  if (lock.schemaVersion >= 2
-    && lock.hostname.toLowerCase() !== os.hostname().toLowerCase()) {
-    return true;
-  }
-  try {
-    process.kill(lock.pid, 0);
-    return true;
-  } catch (error) {
-    if (error?.code === 'ESRCH') {
-      return false;
-    }
-    return true;
-  }
-}
-
-function lockGenerationKey(taskId, token) {
-  return crypto.createHash('sha256').update(taskId + '\0' + token).digest('hex');
-}
-
-function historyPathFor(stateRoot, taskId, token) {
-  return path.join(
-    taskRunLockHistoryDirectory(stateRoot, taskId),
-    lockGenerationKey(taskId, token)
-  );
-}
-
-function assertArchivedGeneration(historyPath, observed) {
-  const archived = readLock(historyPath);
-  if (archived.status !== 'active'
-    || archived.lock.token !== observed.token
-    || archived.lock.recordHash !== observed.recordHash) {
-    throw new Error('TaskRun 锁历史代际损坏: ' + historyPath);
-  }
-  return archived;
-}
-
-function retireTaskRunLock({ stateRoot, taskId, filePath, observed }) {
-  if (observed.schemaVersion !== 2
-    || observed.taskId !== taskId
-    || path.resolve(observed.stateRoot) !== resolveStateRoot(stateRoot)) {
-    throw new Error('TaskRun 锁 owner 与 active 路径绑定不一致');
-  }
-  const historyDirectory = taskRunLockHistoryDirectory(stateRoot, taskId);
-  const historyPath = historyPathFor(stateRoot, taskId, observed.token);
-  fs.mkdirSync(historyDirectory, { recursive: true, mode: 0o700 });
-  if (fs.existsSync(historyPath)) {
-    assertArchivedGeneration(historyPath, observed);
-    const current = readLock(filePath);
-    if (current.status === 'active' && current.lock.token === observed.token) {
-      throw new Error('TaskRun 锁同一代际同时存在于 active 和 history');
-    }
-    return { retired: false, reason: 'already-retired', historyPath };
-  }
-  const current = readLock(filePath);
-  if (current.status === 'missing') {
-    return { retired: false, reason: 'missing', historyPath: null };
-  }
-  if (current.status !== 'active') {
-    throw new Error('TaskRun 锁记录损坏，拒绝自动释放或回收: ' + filePath);
-  }
-  if (current.lock.token !== observed.token
-    || current.lock.recordHash !== observed.recordHash) {
-    return { retired: false, reason: 'owner-changed', historyPath: null };
-  }
-  try {
-    fs.renameSync(filePath, historyPath);
-  } catch (error) {
-    if (fs.existsSync(historyPath)) {
-      assertArchivedGeneration(historyPath, observed);
-      return { retired: false, reason: 'already-retired', historyPath };
-    }
-    const after = readLock(filePath);
-    if (after.status === 'missing') {
-      return { retired: false, reason: 'missing', historyPath: null };
-    }
-    if (after.status === 'active' && after.lock.token !== observed.token) {
-      return { retired: false, reason: 'owner-changed', historyPath: null };
-    }
-    throw error;
-  }
-  assertArchivedGeneration(historyPath, observed);
-  return { retired: true, reason: null, historyPath };
-}
-
-function removeAbandonedLock(options) {
-  if (options.observed.schemaVersion < 2) {
-    throw new Error('发现旧版 TaskRun 文件锁；普通取得路径拒绝并发迁移，请在静默窗口执行 state-repair');
-  }
-  if (options.observed.taskId !== options.taskId
-    || path.resolve(options.observed.stateRoot) !== resolveStateRoot(options.stateRoot)) {
-    throw new Error('TaskRun 锁 owner 与 active 路径绑定不一致');
-  }
-  if (processIsAlive(options.observed)) {
-    return false;
-  }
-  const retired = retireTaskRunLock(options);
-  return retired.retired || retired.reason === 'already-retired';
-}
-
-function createLockRecord(stateRoot, taskId, token) {
-  const unsigned = {
-    schemaVersion: 2,
-    lockKind: 'task-run-mutation',
-    stateRoot,
-    taskId,
-    pid: process.pid,
-    hostname: os.hostname(),
-    token,
-    acquiredAt: new Date().toISOString()
-  };
-  return { ...unsigned, recordHash: lockRecordHash(unsigned) };
+  return taskRunLockManager.lockPath(stateRoot, taskId);
 }
 
 export function acquireTaskRunLock(options = {}) {
-  const stateRoot = resolveStateRoot(options.stateRoot);
-  const taskId = assertTaskId(options.taskId);
-  const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > DEFAULT_LOCK_TIMEOUT_MS) {
-    throw new Error('TaskRun 锁等待时间必须在 0 到 60000 毫秒之间');
-  }
-  const filePath = taskRunLockPath(stateRoot, taskId);
-  const token = crypto.randomUUID();
-  const deadline = Date.now() + timeoutMs;
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const pendingRoot = taskRunLockPendingDirectory(stateRoot, taskId);
-  fs.mkdirSync(pendingRoot, { recursive: true, mode: 0o700 });
-  while (true) {
-    const pending = path.join(pendingRoot, token);
-    try {
-      fs.mkdirSync(pending, { mode: 0o700 });
-      const owner = createLockRecord(stateRoot, taskId, token);
-      fs.writeFileSync(path.join(pending, LOCK_OWNER_FILE), JSON.stringify(owner, null, 2) + '\n', {
-        encoding: 'utf8',
-        flag: 'wx',
-        mode: 0o600
-      });
-      if (fs.existsSync(filePath)) {
-        const conflict = new Error('TaskRun active 锁已存在');
-        conflict.code = 'EEXIST';
-        throw conflict;
-      }
-      fs.renameSync(pending, filePath);
-      return { stateRoot, taskId, filePath, token, owner };
-    } catch (error) {
-      try {
-        if (fs.existsSync(pending)) {
-          fs.rmSync(pending, { recursive: true });
-        }
-      } catch (cleanupError) {
-        throw new Error('TaskRun 待定锁记录清理失败: ' + cleanupError.message);
-      }
-      const activeExists = fs.existsSync(filePath);
-      const contentionError = ['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error?.code);
-      if (!contentionError || (!activeExists && error?.code === 'EPERM')) {
-        throw error;
-      }
-      if (!activeExists) {
-        continue;
-      }
-    }
-    const current = readLock(filePath);
-    if (current.status === 'corrupt') {
-      throw new Error('TaskRun 锁记录损坏，拒绝自动取得: ' + filePath);
-    }
-    if (current.status === 'missing') {
-      continue;
-    }
-    if (removeAbandonedLock({ stateRoot, taskId, filePath, observed: current.lock })) {
-      continue;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error('TaskRun 正在由另一个进程变更，等待锁超时: ' + taskId);
-    }
-    waitForLock();
-  }
+  return taskRunLockManager.acquire(options);
 }
 
 export function assertTaskRunLock(lock, options = {}) {
-  if (!lock?.stateRoot || !lock?.taskId || !lock?.filePath || !lock?.token) {
-    throw new Error('TaskRun 锁句柄无效');
-  }
-  const stateRoot = resolveStateRoot(options.stateRoot ?? lock.stateRoot);
-  const taskId = assertTaskId(options.taskId ?? lock.taskId);
-  const filePath = taskRunLockPath(stateRoot, taskId);
-  if (resolveStateRoot(lock.stateRoot) !== stateRoot
-    || lock.taskId !== taskId
-    || path.resolve(lock.filePath) !== path.resolve(filePath)) {
-    throw new Error('TaskRun 锁句柄与目标不匹配');
-  }
-  const current = readLock(filePath);
-  if (current.status !== 'active'
-    || current.lock.token !== lock.token
-    || current.lock.taskId !== taskId
-    || path.resolve(current.lock.stateRoot) !== stateRoot
-    || current.lock.recordHash !== lock.owner?.recordHash) {
-    throw new Error('TaskRun 锁已不属于当前 owner');
-  }
-  return current.lock;
+  return taskRunLockManager.assert(lock, options);
 }
 
 export function releaseTaskRunLock(lock) {
-  if (!lock?.stateRoot || !lock?.taskId || !lock?.filePath || !lock?.token) {
-    throw new Error('TaskRun 锁句柄无效');
-  }
-  const stateRoot = resolveStateRoot(lock.stateRoot);
-  const taskId = assertTaskId(lock.taskId);
-  if (path.resolve(lock.filePath) !== path.resolve(taskRunLockPath(stateRoot, taskId))) {
-    throw new Error('TaskRun 锁句柄与目标不匹配');
-  }
-  const observed = validateLockRecord(lock.owner);
-  if (!observed
-    || observed.schemaVersion !== 2
-    || observed.taskId !== taskId
-    || path.resolve(observed.stateRoot) !== stateRoot
-    || observed.token !== lock.token) {
-    throw new Error('TaskRun 锁句柄缺少有效 owner 代际');
-  }
-  const retired = retireTaskRunLock({
-    stateRoot,
-    taskId,
-    filePath: lock.filePath,
-    observed
-  });
-  if (retired.retired) {
-    return { released: true, reason: null, historyPath: retired.historyPath };
-  }
-  return {
-    released: false,
-    reason: retired.reason === 'already-retired' ? 'already-released' : retired.reason,
-    historyPath: retired.historyPath
-  };
+  return taskRunLockManager.release(lock);
 }
 
 function eventHash(event) {
@@ -451,34 +156,8 @@ function readRawView(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
-function atomicWrite(filePath, content, pendingDirectory, options = {}) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.mkdirSync(pendingDirectory, { recursive: true });
-  const pending = path.join(pendingDirectory, crypto.randomUUID() + '.tmp');
-  try {
-    fs.writeFileSync(pending, content, { encoding: 'utf8', flag: 'wx' });
-    if (options.replace === false) {
-      fs.linkSync(pending, filePath);
-      try {
-        fs.rmSync(pending);
-      } catch {
-        // 发布后的 pending 只是同一完整 inode 的非权威残留，不改变追加结果。
-      }
-    } else {
-      fs.renameSync(pending, filePath);
-    }
-  } catch (error) {
-    try {
-      fs.rmSync(pending, { force: true });
-    } catch {
-      // 保留原始写入错误；唯一 pending 文件不会成为权威状态。
-    }
-    throw error;
-  }
-}
-
 function writeView(filePath, task) {
-  atomicWrite(
+  atomicWriteFile(
     filePath,
     JSON.stringify(task, null, 2) + '\n',
     path.join(path.dirname(filePath), '.pending')
@@ -574,7 +253,7 @@ function appendEvent(stateRoot, taskId, eventType, task, previousTask, events) {
   };
   const event = { ...unsignedEvent, eventHash: eventHash(unsignedEvent) };
   const directory = taskRunEventDirectory(stateRoot, taskId);
-  atomicWrite(
+  atomicWriteFile(
     path.join(directory, String(sequence).padStart(6, '0') + '.json'),
     JSON.stringify(event, null, 2) + '\n',
     path.join(resolveStateRoot(stateRoot), 'task-run-events', '.pending', taskId),

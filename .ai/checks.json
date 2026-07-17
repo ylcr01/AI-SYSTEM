@@ -98,6 +98,9 @@
       "sideEffect": "none",
       "required": false,
       "impacts": [
+        "40-脚本/lib/atomic-file.mjs",
+        "40-脚本/lib/generation-lock.mjs",
+        "40-脚本/lib/root-task-lock.mjs",
         "40-脚本/lib/root-task.mjs",
         "40-脚本/lib/request-intake.mjs",
         "40-脚本/task-lifecycle.mjs",
@@ -117,7 +120,12 @@
       "sideEffect": "none",
       "required": false,
       "impacts": [
+        "40-脚本/lib/atomic-file.mjs",
+        "40-脚本/lib/generation-lock.mjs",
+        "40-脚本/lib/root-task-lock.mjs",
         "40-脚本/lib/root-task.mjs",
+        "40-脚本/lib/task-run-store.mjs",
+        "40-脚本/lib/task-run.mjs",
         "40-脚本/task-lifecycle.mjs",
         "60-测试/root-task.test.mjs"
       ]
@@ -135,6 +143,8 @@
       "sideEffect": "none",
       "required": false,
       "impacts": [
+        "40-脚本/lib/atomic-file.mjs",
+        "40-脚本/lib/generation-lock.mjs",
         "40-脚本/lib/task-run-store.mjs",
         "40-脚本/lib/task-run.mjs",
         "60-测试/task-run-store.test.mjs"
@@ -153,6 +163,9 @@
       "sideEffect": "none",
       "required": false,
       "impacts": [
+        "40-脚本/lib/atomic-file.mjs",
+        "40-脚本/lib/generation-lock.mjs",
+        "40-脚本/lib/root-task-lock.mjs",
         "40-脚本/lib/worktree-lease.mjs",
         "40-脚本/lib/task-run-store.mjs",
         "40-脚本/lib/task-run.mjs",

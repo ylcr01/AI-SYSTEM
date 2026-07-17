@@ -252,6 +252,7 @@ export function receiveRequest(options = {}) {
     : null;
   let rootTaskId = existing?.rootTaskId ?? null;
   let createdRootTaskId = null;
+  let createdRootTaskEventHash = null;
   if (!existing) {
     const created = createRootTask({
       stateRoot,
@@ -266,6 +267,7 @@ export function receiveRequest(options = {}) {
     });
     rootTaskId = created.rootTask.rootTaskId;
     createdRootTaskId = rootTaskId;
+    createdRootTaskEventHash = created.events[0].eventHash;
   }
   const data = normalizedReceived({
     summary,
@@ -287,7 +289,11 @@ export function receiveRequest(options = {}) {
     }, true);
   } catch (error) {
     if (createdRootTaskId) {
-      removeNewRootTask({ stateRoot, rootTaskId: createdRootTaskId });
+      removeNewRootTask({
+        stateRoot,
+        rootTaskId: createdRootTaskId,
+        expectedCreatedEventHash: createdRootTaskEventHash
+      });
     }
     throw error;
   }

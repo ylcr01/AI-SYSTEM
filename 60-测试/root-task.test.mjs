@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -11,9 +11,19 @@ import {
 } from '../40-脚本/lib/authority-baseline.mjs';
 import { SYSTEM_ROOT } from '../40-脚本/lib/registry.mjs';
 import {
-  appendTaskRunEvent,
-  readTaskRun
-} from '../40-脚本/lib/task-run-store.mjs';
+  createRootTask,
+  freezeExecutableBaseline,
+  recordDelivery,
+  recordTaskRunOutcome,
+  readRootTask,
+  removeNewRootTask
+} from '../40-脚本/lib/root-task.mjs';
+import {
+  acquireRootTaskLock,
+  assertRootTaskLock,
+  releaseRootTaskLock,
+  rootTaskLockPath
+} from '../40-脚本/lib/root-task-lock.mjs';
 
 function run(args) {
   return spawnSync(process.execPath, [
@@ -25,6 +35,32 @@ function run(args) {
     windowsHide: true,
     timeout: 10000
   });
+}
+
+function runAsync(args) {
+  const child = spawn(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task-lifecycle.mjs'),
+    ...args
+  ], {
+    cwd: SYSTEM_ROOT,
+    windowsHide: true
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  return {
+    child,
+    result: new Promise((resolve) => {
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    })
+  };
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 function hash(value) {
@@ -462,7 +498,7 @@ test('executable baseline freezes first budget and versions later scope changes'
   assert.match(postSupersession.stderr, /不能继续调整预算/);
 });
 
-test('executable baseline cannot be frozen after TaskRun outcome is known', () => {
+test('executable baseline cannot be frozen after a TaskRun is linked', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-late-baseline-'));
   const started = run([
     'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
@@ -472,17 +508,6 @@ test('executable baseline cannot be frozen after TaskRun outcome is known', () =
   ]);
   assert.equal(started.status, 0, started.stderr);
   const task = JSON.parse(started.stdout).task;
-  const stored = readTaskRun({ stateRoot, taskId: task.taskId });
-  appendTaskRunEvent({
-    stateRoot,
-    eventType: 'task.finished',
-    expectedPreviousEventHash: stored.events.at(-1)?.eventHash ?? null,
-    task: {
-      ...stored.task,
-      status: 'cancelled',
-      finishedAt: new Date().toISOString()
-    }
-  });
   const beforeRepair = run([
     'root-show', '--state-root', stateRoot, '--root-task-id', task.rootTaskId
   ]);
@@ -502,24 +527,26 @@ test('executable baseline cannot be frozen after TaskRun outcome is known', () =
 
 test('V1 acceptance binds criteria, residual risk and post-delivery change evidence', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-acceptance-v1-'));
-  const started = run([
-    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
-    '--cwd', SYSTEM_ROOT,
-    '--task-id', 'task-acceptance-v1', '--intent', '按冻结标准交付并验收',
-    '--task-type', 'system'
-  ]);
-  assert.equal(started.status, 0, started.stderr);
-  const task = JSON.parse(started.stdout).task;
+  createRoot(stateRoot, 'root-acceptance-v1');
   const criteriaHash = hash('V1 acceptance criteria');
   const frozen = run([
     'baseline-freeze', '--state-root', stateRoot,
-    '--root-task-id', task.rootTaskId,
+    '--root-task-id', 'root-acceptance-v1',
     '--scope-hash', hash('V1 accepted scope'),
     '--acceptance-hash', criteriaHash,
     '--budget-ms', '600000', '--budget-source', 'user-agreed',
     '--evidence-ref', 'user:v1-600000ms-budget'
   ]);
   assert.equal(frozen.status, 0, frozen.stderr);
+  const started = run([
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-acceptance-v1', '--intent', '按冻结标准交付并验收',
+    '--root-task-id', 'root-acceptance-v1',
+    '--task-type', 'system'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  const task = JSON.parse(started.stdout).task;
   const unresolved = run([
     'risk-record', '--state-root', stateRoot,
     '--root-task-id', task.rootTaskId,
@@ -669,6 +696,229 @@ test('RootTask exclusions are fixed, user-confirmed and immutable', () => {
   ]);
   assert.equal(invalidReason.status, 1);
   assert.match(invalidReason.stderr, /固定集合/);
+});
+
+test('concurrent RootTask budget mutations serialize from the current chain head', async () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-budget-lock-'));
+  createRoot(stateRoot);
+  const frozen = run([
+    'baseline-freeze', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal',
+    '--scope-hash', hash('concurrent budget scope'),
+    '--acceptance-hash', hash('concurrent budget acceptance'),
+    '--budget-ms', '600000', '--budget-source', 'user-agreed',
+    '--evidence-ref', 'user:concurrent-budget-baseline'
+  ]);
+  assert.equal(frozen.status, 0, frozen.stderr);
+
+  const heldLock = acquireRootTaskLock({
+    stateRoot,
+    rootTaskId: 'root-test-goal',
+    timeoutMs: 1000
+  });
+  const first = runAsync([
+    'budget-adjust', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal', '--budget-ms', '900000',
+    '--confirmation-ref', 'codex:concurrent-budget-a'
+  ]);
+  const second = runAsync([
+    'budget-adjust', '--state-root', stateRoot,
+    '--root-task-id', 'root-test-goal', '--budget-ms', '1200000',
+    '--confirmation-ref', 'codex:concurrent-budget-b'
+  ]);
+  await delay(200);
+  assert.equal(first.child.exitCode, null);
+  assert.equal(second.child.exitCode, null);
+  assert.equal(readRootTask({ stateRoot, rootTaskId: 'root-test-goal' }).events.length, 2);
+  releaseRootTaskLock(heldLock);
+
+  const results = await Promise.all([first.result, second.result]);
+  results.forEach((result) => assert.equal(result.status, 0, result.stderr));
+  const current = readRootTask({ stateRoot, rootTaskId: 'root-test-goal' });
+  const adjustments = current.rootTask.executionBaseline.budget.adjustments;
+  assert.equal(adjustments.length, 2);
+  assert.equal(adjustments[0].fromBudgetMs, 600000);
+  assert.equal(adjustments[1].fromBudgetMs, adjustments[0].toBudgetMs);
+  assert.deepEqual(
+    adjustments.map((item) => item.toBudgetMs).sort((a, b) => a - b),
+    [900000, 1200000]
+  );
+  assert.equal(current.events.length, 4);
+  assert.equal(fs.existsSync(rootTaskLockPath(stateRoot, 'root-test-goal')), false);
+});
+
+test('conflicting concurrent exclusions leave one valid immutable RootTask event', async () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-exclusion-lock-'));
+  createRoot(stateRoot);
+  const heldLock = acquireRootTaskLock({
+    stateRoot,
+    rootTaskId: 'root-test-goal',
+    timeoutMs: 1000
+  });
+  const first = runAsync([
+    'exclude', '--state-root', stateRoot, '--root-task-id', 'root-test-goal',
+    '--reason-code', 'user-withdrawal', '--evidence-ref', 'codex:concurrent-withdrawal',
+    '--confirmation-ref', 'codex:confirmed-concurrent-withdrawal',
+    '--unrelated-to-system-outcome', 'true'
+  ]);
+  const second = runAsync([
+    'exclude', '--state-root', stateRoot, '--root-task-id', 'root-test-goal',
+    '--reason-code', 'duplicate-misclick', '--evidence-ref', 'codex:concurrent-duplicate',
+    '--confirmation-ref', 'codex:confirmed-concurrent-duplicate',
+    '--unrelated-to-system-outcome', 'true'
+  ]);
+  await delay(200);
+  releaseRootTaskLock(heldLock);
+
+  const results = await Promise.all([first.result, second.result]);
+  assert.deepEqual(results.map((result) => result.status).sort(), [0, 1]);
+  assert.match(results.find((result) => result.status === 1).stderr, /不能重置/);
+  const current = readRootTask({ stateRoot, rootTaskId: 'root-test-goal' });
+  assert.equal(current.events.length, 2);
+  assert.ok(['user-withdrawal', 'duplicate-misclick']
+    .includes(current.rootTask.outcome.exclusion.reasonCode));
+});
+
+test('RootTask event publication never replaces an occupied final sequence path', {
+  concurrency: false
+}, () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-event-no-replace-'));
+  const created = createRoot(stateRoot);
+  const eventPath = path.join(created.directory, '000002.json');
+  const originalLink = fs.linkSync;
+  let injected = false;
+  try {
+    fs.linkSync = (source, destination) => {
+      if (!injected && path.resolve(destination) === path.resolve(eventPath)) {
+        injected = true;
+        fs.linkSync = originalLink;
+        fs.writeFileSync(destination, 'occupied-sequence\n', { flag: 'wx' });
+      }
+      return originalLink(source, destination);
+    };
+    assert.throws(() => freezeExecutableBaseline({
+      stateRoot,
+      rootTaskId: 'root-test-goal',
+      scopeHash: hash('no replace scope'),
+      acceptanceCriteriaHash: hash('no replace acceptance'),
+      budgetMs: 600000,
+      budgetSource: 'user-agreed',
+      evidenceReference: 'user:no-replace-baseline'
+    }), /EEXIST|already exists/);
+    assert.equal(injected, true);
+    assert.equal(fs.readFileSync(eventPath, 'utf8'), 'occupied-sequence\n');
+  } finally {
+    fs.linkSync = originalLink;
+    fs.rmSync(eventPath, { force: true });
+  }
+  const unchanged = readRootTask({ stateRoot, rootTaskId: 'root-test-goal' });
+  assert.equal(unchanged.events.length, 1);
+  const pending = path.join(stateRoot, 'root-task-event-pending', 'root-test-goal');
+  assert.deepEqual(fs.existsSync(pending) ? fs.readdirSync(pending) : [], []);
+});
+
+test('failed first RootTask publication leaves no empty authority directory and can retry', {
+  concurrency: false
+}, () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-first-publish-'));
+  const rootTaskId = 'root-first-publish-retry';
+  const directory = path.join(stateRoot, 'root-tasks', rootTaskId);
+  const originalLink = fs.linkSync;
+  let injected = false;
+  try {
+    fs.linkSync = (source, destination) => {
+      if (!injected && path.resolve(destination) === path.resolve(path.join(directory, '000001.json'))) {
+        injected = true;
+        const error = new Error('injected unsupported atomic publication');
+        error.code = 'EXDEV';
+        throw error;
+      }
+      return originalLink(source, destination);
+    };
+    assert.throws(() => createRootTask({
+      stateRoot,
+      rootTaskId,
+      summary: '验证首事件发布失败后可重试',
+      sourceReference: 'codex:first-publication-retry',
+      contentHash: hash('first publication retry')
+    }), /unsupported atomic publication/);
+  } finally {
+    fs.linkSync = originalLink;
+  }
+  assert.equal(injected, true);
+  assert.equal(fs.existsSync(directory), false);
+  const retried = createRootTask({
+    stateRoot,
+    rootTaskId,
+    summary: '验证首事件发布失败后可重试',
+    sourceReference: 'codex:first-publication-retry',
+    contentHash: hash('first publication retry')
+  });
+  assert.equal(retried.events.length, 1);
+});
+
+test('RootTask mutation locks bind their path and protect a newer generation', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-lock-binding-'));
+  const rootTaskId = 'root-lock-binding';
+  const oldOwner = acquireRootTaskLock({ stateRoot, rootTaskId, timeoutMs: 1000 });
+  assert.throws(() => recordTaskRunOutcome({
+    stateRoot,
+    rootTaskId,
+    taskId: 'task-inverse-lock-order',
+    rootTaskLock: oldOwner
+  }), /必须先取得 TaskRun 锁/);
+  assert.throws(() => recordDelivery({
+    stateRoot,
+    taskId: 'task-delivery-lock-order',
+    rootTaskLock: oldOwner
+  }), /必须自行管理 RootTask 锁/);
+  assert.equal(releaseRootTaskLock(oldOwner).released, true);
+  const newOwner = acquireRootTaskLock({ stateRoot, rootTaskId, timeoutMs: 1000 });
+  const replay = releaseRootTaskLock(oldOwner);
+  assert.equal(replay.released, false);
+  assert.equal(replay.reason, 'already-released');
+  assertRootTaskLock(newOwner, { stateRoot, rootTaskId });
+  releaseRootTaskLock(newOwner);
+
+  const sourceRootTaskId = 'root-lock-source';
+  const targetRootTaskId = 'root-lock-target';
+  const sourceOwner = acquireRootTaskLock({
+    stateRoot,
+    rootTaskId: sourceRootTaskId,
+    timeoutMs: 1000
+  });
+  const sourcePath = rootTaskLockPath(stateRoot, sourceRootTaskId);
+  const targetPath = rootTaskLockPath(stateRoot, targetRootTaskId);
+  fs.renameSync(sourcePath, targetPath);
+  try {
+    assert.throws(
+      () => acquireRootTaskLock({ stateRoot, rootTaskId: targetRootTaskId, timeoutMs: 0 }),
+      /owner 与 active 路径绑定不一致/
+    );
+  } finally {
+    fs.renameSync(targetPath, sourcePath);
+    releaseRootTaskLock(sourceOwner);
+  }
+});
+
+test('RootTask creation rollback is bound to the exact created event generation', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-rollback-binding-'));
+  const created = createRoot(stateRoot, 'root-rollback-binding');
+  assert.throws(() => removeNewRootTask({
+    stateRoot,
+    rootTaskId: 'root-rollback-binding',
+    expectedCreatedEventHash: '0'.repeat(64)
+  }), /只能回滚本次新建/);
+  assert.equal(
+    readRootTask({ stateRoot, rootTaskId: 'root-rollback-binding' }).events.length,
+    1
+  );
+  removeNewRootTask({
+    stateRoot,
+    rootTaskId: 'root-rollback-binding',
+    expectedCreatedEventHash: created.events[0].eventHash
+  });
+  assert.equal(fs.existsSync(created.directory), false);
 });
 
 test('RootTask event hashes expose overwritten history', () => {

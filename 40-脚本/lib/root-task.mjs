@@ -6,10 +6,21 @@ import {
   AUTHORITY_BASELINE,
   isKnownAuthorityBaselineVersion
 } from './authority-baseline.mjs';
+import { atomicWriteFile } from './atomic-file.mjs';
 import { assertTaskId } from './knowledge-gate.mjs';
 import { runGit, SYSTEM_ROOT } from './registry.mjs';
+import {
+  acquireRootTaskLock,
+  assertRootTaskLock,
+  releaseRootTaskLock
+} from './root-task-lock.mjs';
 import { readServiceScopes } from './service-scope.mjs';
-import { readTaskRun } from './task-run-store.mjs';
+import {
+  acquireTaskRunLock,
+  assertTaskRunLock,
+  readTaskRun,
+  releaseTaskRunLock
+} from './task-run-store.mjs';
 import {
   assertTaskWorktreeLease,
   releaseTaskWorktreeLease
@@ -231,9 +242,21 @@ function readEvents(stateRoot, rootTaskId) {
   });
 }
 
-function appendEvent(stateRoot, rootTaskId, eventType, data) {
+function appendEvent(stateRoot, rootTaskId, eventType, data, options = {}) {
+  assertRootTaskLock(options.lock, { stateRoot, rootTaskId });
   const directory = eventDirectory(stateRoot, rootTaskId);
   const events = fs.existsSync(directory) ? readEvents(stateRoot, rootTaskId) : [];
+  if (!Object.prototype.hasOwnProperty.call(options, 'expectedPreviousEventHash')) {
+    throw new Error('RootTask 事件追加必须绑定预期链头');
+  }
+  const expectedPreviousEventHash = options.expectedPreviousEventHash;
+  if (expectedPreviousEventHash !== null
+    && !CONTENT_HASH_PATTERN.test(expectedPreviousEventHash ?? '')) {
+    throw new Error('RootTask 预期链头格式无效');
+  }
+  if ((events.at(-1)?.eventHash ?? null) !== expectedPreviousEventHash) {
+    throw new Error('RootTask 事件链头已经变化，拒绝陈旧快照追加');
+  }
   const sequence = events.length + 1;
   const unsignedEvent = {
     schemaVersion: 1,
@@ -247,11 +270,12 @@ function appendEvent(stateRoot, rootTaskId, eventType, data) {
     data
   };
   const event = { ...unsignedEvent, eventHash: eventHash(unsignedEvent) };
-  fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(
+  rootTaskFromEvents([...events, event]);
+  atomicWriteFile(
     path.join(directory, String(sequence).padStart(6, '0') + '.json'),
     JSON.stringify(event, null, 2) + '\n',
-    { encoding: 'utf8', flag: 'wx' }
+    path.join(resolveStateRoot(stateRoot), 'root-task-event-pending', rootTaskId),
+    { replace: false }
   );
   return event;
 }
@@ -599,12 +623,59 @@ export function readRootTask(options = {}) {
   };
 }
 
+function lastEventHash(current) {
+  return current.events.at(-1)?.eventHash ?? null;
+}
+
+function withRootTaskMutationLock(options, callback) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (options.rootTaskLock) {
+    assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
+    return callback(options.rootTaskLock);
+  }
+  const lock = acquireRootTaskLock({
+    stateRoot,
+    rootTaskId,
+    timeoutMs: options.rootTaskLockTimeoutMs
+  });
+  try {
+    return callback(lock);
+  } finally {
+    releaseRootTaskLock(lock);
+  }
+}
+
+function withTaskRunMutationLock(options, taskId, callback) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  if (options.taskRunLock) {
+    assertTaskRunLock(options.taskRunLock, { stateRoot, taskId });
+    return callback(options.taskRunLock);
+  }
+  const lock = acquireTaskRunLock({
+    stateRoot,
+    taskId,
+    timeoutMs: options.taskRunLockTimeoutMs
+  });
+  try {
+    return callback(lock);
+  } finally {
+    releaseTaskRunLock(lock);
+  }
+}
+
 export function createRootTask(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId ?? (
     'root-' + new Date().toISOString().replace(/[-:.TZ]/g, '')
       + '-' + crypto.randomUUID().slice(0, 8)
   ));
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      createRootTask({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const directory = eventDirectory(stateRoot, rootTaskId);
   if (fs.existsSync(directory)) {
     throw new Error('RootTask 已存在: ' + rootTaskId);
@@ -647,13 +718,19 @@ export function createRootTask(options = {}) {
       statisticalDefinitionVersion,
       serviceScopeVersion
     }
-  });
+  }, { lock: options.rootTaskLock, expectedPreviousEventHash: null });
   return readRootTask({ stateRoot, rootTaskId });
 }
 
 export function freezeExecutableBaseline(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      freezeExecutableBaseline({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const data = {
     scopeVersion: 1,
     scopeHash: normalizeContentHash(options.scopeHash),
@@ -684,20 +761,26 @@ export function freezeExecutableBaseline(options = {}) {
   if (!data.evidenceReference.startsWith('user:')) {
     throw new Error('user-agreed 时间预算必须引用明确的 user: 确认证据');
   }
-  const linkedResultKnown = current.rootTask.taskRunIds.some((taskId) => {
-    const task = readTaskRun({ stateRoot, taskId }).task;
-    return TERMINAL_STATUSES.has(task.status) || Boolean(task.finishedAt);
-  });
-  if (current.rootTask.outcome.taskRuns.terminal > 0 || linkedResultKnown) {
-    throw new Error('RootTask 已产生 TaskRun 结果，不能事后冻结可执行基线或时间预算');
+  if (current.rootTask.taskRunIds.length > 0
+    || current.rootTask.outcome.taskRuns.terminal > 0) {
+    throw new Error('RootTask 已关联 TaskRun，不能事后冻结可执行基线或时间预算');
   }
-  appendEvent(stateRoot, rootTaskId, 'executable-baseline.frozen', data);
+  appendEvent(stateRoot, rootTaskId, 'executable-baseline.frozen', data, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
+  });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
 
 export function recordScopeChange(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      recordScopeChange({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const changeKind = options.changeKind;
   if (!SCOPE_CHANGE_KINDS.has(changeKind)) {
     throw new Error('RootTask 范围变化类型必须是 non-material 或 material');
@@ -744,6 +827,9 @@ export function recordScopeChange(options = {}) {
     fromVersion: previous.version,
     toVersion: previous.version + 1,
     ...comparable
+  }, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
   });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
@@ -751,6 +837,12 @@ export function recordScopeChange(options = {}) {
 export function adjustTimeBudget(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      adjustTimeBudget({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const toBudgetMs = normalizeBudgetMs(options.budgetMs);
   const confirmationReference = normalizeSourceReference(options.confirmationReference);
   const current = readRootTask({ stateRoot, rootTaskId });
@@ -775,6 +867,9 @@ export function adjustTimeBudget(options = {}) {
     toBudgetMs,
     confirmedBy: 'user',
     confirmationReference
+  }, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
   });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
@@ -782,6 +877,12 @@ export function adjustTimeBudget(options = {}) {
 export function recordResidualRisk(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      recordResidualRisk({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const status = options.status;
   if (!RISK_STATUSES.has(status)) {
     throw new Error('RootTask 残留风险状态无效');
@@ -819,13 +920,22 @@ export function recordResidualRisk(options = {}) {
   if (existing && JSON.stringify(existing) === JSON.stringify(data)) {
     return { ...current, idempotent: true };
   }
-  appendEvent(stateRoot, rootTaskId, 'residual-risk.recorded', data);
+  appendEvent(stateRoot, rootTaskId, 'residual-risk.recorded', data, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
+  });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
 
 export function recordPostDeliveryChange(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      recordPostDeliveryChange({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const classification = options.classification;
   const reasonCode = options.reasonCode;
   if (!POST_DELIVERY_REASONS[classification]?.has(reasonCode)) {
@@ -856,13 +966,22 @@ export function recordPostDeliveryChange(options = {}) {
   if (duplicate) {
     return { ...current, idempotent: true };
   }
-  appendEvent(stateRoot, rootTaskId, 'post-delivery-change.recorded', data);
+  appendEvent(stateRoot, rootTaskId, 'post-delivery-change.recorded', data, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
+  });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
 
 export function recordExclusion(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      recordExclusion({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   if (!EXCLUSION_REASONS.has(options.reasonCode)) {
     throw new Error('RootTask 排除原因不在 V1.0 固定集合中');
   }
@@ -891,14 +1010,27 @@ export function recordExclusion(options = {}) {
     }
     throw new Error('RootTask 排除事件已经记录，不能重置');
   }
-  appendEvent(stateRoot, rootTaskId, 'exclusion.recorded', data);
+  appendEvent(stateRoot, rootTaskId, 'exclusion.recorded', data, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
+  });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
 
 export function removeNewRootTask(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      removeNewRootTask({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const taskId = options.taskId ? assertTaskId(options.taskId) : null;
+  const expectedCreatedEventHash = options.expectedCreatedEventHash;
+  if (!CONTENT_HASH_PATTERN.test(expectedCreatedEventHash ?? '')) {
+    throw new Error('RootTask rollback 必须绑定本次 root.created eventHash');
+  }
   const events = readEvents(stateRoot, rootTaskId);
   const linkedTaskId = events[1]?.eventType === 'task-run.linked'
     ? events[1].data?.taskId
@@ -906,6 +1038,7 @@ export function removeNewRootTask(options = {}) {
   if (events.length < 1
     || events.length > 2
     || events[0].eventType !== 'root.created'
+    || events[0].eventHash !== expectedCreatedEventHash
     || (events.length === 2 && (!taskId || linkedTaskId !== taskId))) {
     throw new Error('只能回滚本次新建且没有其他关联的 RootTask');
   }
@@ -920,20 +1053,45 @@ export function linkTaskRun(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
   const taskId = assertTaskId(options.taskId);
+  if (options.rootTaskLock && !options.taskRunLock) {
+    throw new Error('跨 TaskRun/RootTask 变更必须先取得 TaskRun 锁');
+  }
+  if (!options.taskRunLock) {
+    return withTaskRunMutationLock({ ...options, stateRoot }, taskId, (taskRunLock) => (
+      linkTaskRun({ ...options, stateRoot, rootTaskId, taskId, taskRunLock })
+    ));
+  }
+  assertTaskRunLock(options.taskRunLock, { stateRoot, taskId });
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      linkTaskRun({
+        ...options,
+        stateRoot,
+        rootTaskId,
+        taskId,
+        taskRunLock: options.taskRunLock,
+        rootTaskLock
+      })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const current = readRootTask({ stateRoot, rootTaskId });
   if (current.rootTask.taskRunIds.includes(taskId)) {
     return { ...current, idempotent: true };
   }
   let task;
   try {
-    task = readTaskRun({ stateRoot, taskId }).task;
+    task = readTaskRun({ stateRoot, taskId, lock: options.taskRunLock }).task;
   } catch {
     throw new Error('RootTask 不能关联不存在或无效的 TaskRun: ' + taskId);
   }
   if (task.taskId !== taskId || task.rootTaskId !== rootTaskId) {
     throw new Error('RootTask 与 TaskRun 关联身份不一致');
   }
-  appendEvent(stateRoot, rootTaskId, 'task-run.linked', { taskId });
+  appendEvent(stateRoot, rootTaskId, 'task-run.linked', { taskId }, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
+  });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
 
@@ -941,8 +1099,30 @@ export function recordTaskRunOutcome(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
   const taskId = assertTaskId(options.taskId);
+  if (options.rootTaskLock && !options.taskRunLock) {
+    throw new Error('跨 TaskRun/RootTask 变更必须先取得 TaskRun 锁');
+  }
+  if (!options.taskRunLock) {
+    return withTaskRunMutationLock({ ...options, stateRoot }, taskId, (taskRunLock) => (
+      recordTaskRunOutcome({ ...options, stateRoot, rootTaskId, taskId, taskRunLock })
+    ));
+  }
+  assertTaskRunLock(options.taskRunLock, { stateRoot, taskId });
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      recordTaskRunOutcome({
+        ...options,
+        stateRoot,
+        rootTaskId,
+        taskId,
+        taskRunLock: options.taskRunLock,
+        rootTaskLock
+      })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const current = readRootTask({ stateRoot, rootTaskId });
-  const task = readTaskRun({ stateRoot, taskId }).task;
+  const task = readTaskRun({ stateRoot, taskId, lock: options.taskRunLock }).task;
   if (!current.rootTask.taskRunIds.includes(taskId)
     || task.rootTaskId !== rootTaskId
     || !TERMINAL_STATUSES.has(task.status)
@@ -960,6 +1140,9 @@ export function recordTaskRunOutcome(options = {}) {
     taskId,
     status: task.status,
     finishedAt: task.finishedAt
+  }, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
   });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }
@@ -967,40 +1150,68 @@ export function recordTaskRunOutcome(options = {}) {
 export function recordDelivery(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const taskId = assertTaskId(options.taskId);
-  const task = readTaskRun({ stateRoot, taskId }).task;
+  if (options.rootTaskLock) {
+    throw new Error('正式交付必须自行管理 RootTask 锁并在释放后处理工作树租约');
+  }
+  if (!options.taskRunLock) {
+    return withTaskRunMutationLock({ ...options, stateRoot }, taskId, (taskRunLock) => (
+      recordDelivery({ ...options, stateRoot, taskId, taskRunLock })
+    ));
+  }
+  assertTaskRunLock(options.taskRunLock, { stateRoot, taskId });
+  const task = readTaskRun({ stateRoot, taskId, lock: options.taskRunLock }).task;
   const rootTaskId = assertRootTaskId(task.rootTaskId);
   const evidenceReference = normalizeSourceReference(options.evidenceReference);
-  let current = readRootTask({ stateRoot, rootTaskId });
-  const formalV1 = current.rootTask.versions.metricContractVersion === 'V1.0'
-    && current.rootTask.versions.statisticalDefinitionVersion === 'V1.0';
-  const existing = current.rootTask.outcome.deliveries.find((item) => item.taskId === taskId);
-  if (existing) {
-    if (existing.evidenceReference !== evidenceReference) {
-      throw new Error('同一 TaskRun 的正式交付事件不能重置');
+  const beforeLock = readRootTask({ stateRoot, rootTaskId });
+  const beforeLockDelivery = beforeLock.rootTask.outcome.deliveries
+    .find((item) => item.taskId === taskId);
+  if (!beforeLockDelivery) {
+    assertTaskWorktreeLease(task, { stateRoot });
+  }
+  let deliveryResult;
+  withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => {
+    let current = readRootTask({ stateRoot, rootTaskId });
+    const existing = current.rootTask.outcome.deliveries
+      .find((item) => item.taskId === taskId);
+    if (existing) {
+      if (existing.evidenceReference !== evidenceReference) {
+        throw new Error('同一 TaskRun 的正式交付事件不能重置');
+      }
+      deliveryResult = { ...current, deliveryEventId: existing.eventId, idempotent: true };
+      return;
     }
-    const leaseRelease = releaseTaskWorktreeLease(task, {
+    assertTaskWorktreeLease(task, { stateRoot });
+    recordTaskRunOutcome({
       stateRoot,
-      reason: 'delivery-recorded',
-      evidenceReference: 'root-task:delivery:' + taskId,
-      metadata: { deliveryEventId: existing.eventId }
+      rootTaskId,
+      taskId,
+      taskRunLock: options.taskRunLock,
+      rootTaskLock
     });
-    return { ...current, leaseRelease, idempotent: true };
-  }
-  assertTaskWorktreeLease(task, { stateRoot });
-  recordTaskRunOutcome({ stateRoot, rootTaskId, taskId });
-  current = readRootTask({ stateRoot, rootTaskId });
-  const checks = task.execution?.checkSummary;
-  if (task.status !== 'completed'
-    || !Number.isInteger(checks?.total)
-    || checks.total < 1
-    || checks.passed !== checks.total) {
-    throw new Error('正式交付需要已完成 TaskRun 和至少一项全部通过的检查');
-  }
-  const artifact = formalV1 ? deliveryArtifact(task, evidenceReference) : null;
-  const deliveryEvent = appendEvent(stateRoot, rootTaskId, 'delivery.recorded', {
-    taskId,
-    evidenceReference,
-    artifact
+    current = readRootTask({ stateRoot, rootTaskId });
+    const checks = task.execution?.checkSummary;
+    if (task.status !== 'completed'
+      || !Number.isInteger(checks?.total)
+      || checks.total < 1
+      || checks.passed !== checks.total) {
+      throw new Error('正式交付需要已完成 TaskRun 和至少一项全部通过的检查');
+    }
+    const formalV1 = current.rootTask.versions.metricContractVersion === 'V1.0'
+      && current.rootTask.versions.statisticalDefinitionVersion === 'V1.0';
+    const artifact = formalV1 ? deliveryArtifact(task, evidenceReference) : null;
+    const deliveryEvent = appendEvent(stateRoot, rootTaskId, 'delivery.recorded', {
+      taskId,
+      evidenceReference,
+      artifact
+    }, {
+      lock: rootTaskLock,
+      expectedPreviousEventHash: lastEventHash(current)
+    });
+    deliveryResult = {
+      ...readRootTask({ stateRoot, rootTaskId }),
+      deliveryEventId: deliveryEvent.eventId,
+      idempotent: false
+    };
   });
   let leaseRelease;
   try {
@@ -1008,19 +1219,26 @@ export function recordDelivery(options = {}) {
       stateRoot,
       reason: 'delivery-recorded',
       evidenceReference: 'root-task:delivery:' + taskId,
-      metadata: { deliveryEventId: deliveryEvent.eventId }
+      metadata: { deliveryEventId: deliveryResult.deliveryEventId }
     });
   } catch (error) {
     throw new Error('正式交付已记录，但工作树租约释放失败: ' + error.message, {
       cause: error
     });
   }
-  return { ...readRootTask({ stateRoot, rootTaskId }), leaseRelease, idempotent: false };
+  const { deliveryEventId, ...result } = deliveryResult;
+  return { ...result, leaseRelease };
 }
 
 export function recordAcceptance(options = {}) {
   const stateRoot = resolveStateRoot(options.stateRoot);
   const rootTaskId = assertRootTaskId(options.rootTaskId);
+  if (!options.rootTaskLock) {
+    return withRootTaskMutationLock({ ...options, stateRoot, rootTaskId }, (rootTaskLock) => (
+      recordAcceptance({ ...options, stateRoot, rootTaskId, rootTaskLock })
+    ));
+  }
+  assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const decision = options.decision;
   if (!ACCEPTANCE_DECISIONS.has(decision)) {
     throw new Error('验收 decision 必须是 passed 或 rejected');
@@ -1080,6 +1298,9 @@ export function recordAcceptance(options = {}) {
     source: 'user',
     evidenceReference,
     assessment
+  }, {
+    lock: options.rootTaskLock,
+    expectedPreviousEventHash: lastEventHash(current)
   });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
 }

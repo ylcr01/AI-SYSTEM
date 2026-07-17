@@ -883,6 +883,7 @@ function startTaskLocked(options = {}) {
     : null;
   let task = null;
   let createdRootTask = false;
+  let createdRootTaskEventHash = null;
   let rootLinked = false;
   try {
     const git = captureGit(context.context.gitRoot);
@@ -904,7 +905,9 @@ function startTaskLocked(options = {}) {
     const baselineFiles = captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT]);
     createdRootTask = legacyCompatibility !== null && !options.rootTaskId;
     if (!rootTask) {
-      rootTask = createRootTask({ stateRoot, summary: options.intent ?? '' }).rootTask;
+      const created = createRootTask({ stateRoot, summary: options.intent ?? '' });
+      rootTask = created.rootTask;
+      createdRootTaskEventHash = created.events[0].eventHash;
     }
     task = {
       schemaVersion: legacyCompatibility === null ? 6 : 5,
@@ -982,7 +985,12 @@ function startTaskLocked(options = {}) {
     assertTaskWorktreeLease(task, { stateRoot });
     writeTask(filePath, task, 'task.created', options.taskRunLock);
     assertTaskWorktreeLease(task, { stateRoot });
-    linkTaskRun({ stateRoot, rootTaskId: rootTask.rootTaskId, taskId });
+    linkTaskRun({
+      stateRoot,
+      rootTaskId: rootTask.rootTaskId,
+      taskId,
+      taskRunLock: options.taskRunLock
+    });
     rootLinked = true;
     return { task, filePath, stateRoot };
   } catch (error) {
@@ -1034,7 +1042,8 @@ function startTaskLocked(options = {}) {
         removeNewRootTask({
           stateRoot,
           rootTaskId: rootTask.rootTaskId,
-          taskId
+          taskId,
+          expectedCreatedEventHash: createdRootTaskEventHash
         });
       } catch (cleanupError) {
         cleanupErrors.push(cleanupError.message);
@@ -1175,7 +1184,12 @@ function finishTaskLocked(options = {}) {
       }
     }
     const rootOutcome = task.rootTaskId
-      ? recordTaskRunOutcome({ stateRoot, rootTaskId: task.rootTaskId, taskId: task.taskId })
+      ? recordTaskRunOutcome({
+        stateRoot,
+        rootTaskId: task.rootTaskId,
+        taskId: task.taskId,
+        taskRunLock: options.taskRunLock
+      })
       : null;
     leaseRelease ??= releaseTerminalTaskLease(task, stateRoot);
     return {
@@ -1350,7 +1364,12 @@ function finishTaskLocked(options = {}) {
   }
   writeTask(filePath, task, 'task.finished', options.taskRunLock);
   const rootOutcome = task.rootTaskId
-    ? recordTaskRunOutcome({ stateRoot, rootTaskId: task.rootTaskId, taskId: task.taskId })
+    ? recordTaskRunOutcome({
+      stateRoot,
+      rootTaskId: task.rootTaskId,
+      taskId: task.taskId,
+      taskRunLock: options.taskRunLock
+    })
     : null;
   const leaseRelease = releaseTerminalTaskLease(task, stateRoot);
   return {

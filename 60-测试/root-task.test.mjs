@@ -472,12 +472,13 @@ test('executable baseline cannot be frozen after TaskRun outcome is known', () =
   ]);
   assert.equal(started.status, 0, started.stderr);
   const task = JSON.parse(started.stdout).task;
-  const stored = readTaskRun({ stateRoot, taskId: task.taskId }).task;
+  const stored = readTaskRun({ stateRoot, taskId: task.taskId });
   appendTaskRunEvent({
     stateRoot,
     eventType: 'task.finished',
+    expectedPreviousEventHash: stored.events.at(-1)?.eventHash ?? null,
     task: {
-      ...stored,
+      ...stored.task,
       status: 'cancelled',
       finishedAt: new Date().toISOString()
     }

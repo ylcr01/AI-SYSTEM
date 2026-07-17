@@ -479,13 +479,30 @@ function taskLocation(filePath) {
   };
 }
 
-function writeTask(filePath, task, eventType) {
-  const location = taskLocation(filePath);
-  return appendTaskRunEvent({ ...location, task, eventType });
+function withTaskRunMutationLock(options, callback) {
+  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
+  if (!options.taskId) {
+    throw new Error('缺少 taskId');
+  }
+  const lock = acquireTaskRunLock({
+    stateRoot,
+    taskId: options.taskId,
+    timeoutMs: options.taskRunLockTimeoutMs ?? options.finishLockTimeoutMs
+  });
+  try {
+    return callback({ stateRoot, taskId: options.taskId, lock });
+  } finally {
+    releaseTaskRunLock(lock);
+  }
 }
 
-function readTask(filePath) {
-  return readTaskRun(taskLocation(filePath)).task;
+function writeTask(filePath, task, eventType, lock) {
+  const location = taskLocation(filePath);
+  return appendTaskRunEvent({ ...location, task, eventType, lock });
+}
+
+function readTask(filePath, lock) {
+  return readTaskRun({ ...taskLocation(filePath), lock }).task;
 }
 
 function assertTaskIsMutable(task) {
@@ -594,13 +611,15 @@ export function linkTaskObservability(options = {}) {
   const skipped = [];
 
   for (const [taskId, references] of referencesByTask) {
+    let lock = null;
     try {
+      lock = acquireTaskRunLock({ stateRoot, taskId });
       const filePath = taskPath(stateRoot, taskId);
       if (!fs.existsSync(filePath)) {
         skipped.push({ taskId, reason: 'task-run-not-found' });
         continue;
       }
-      const task = readTask(filePath);
+      const task = readTask(filePath, lock);
       if (!TERMINAL_STATUSES.has(task.status) || !task.finishedAt) {
         skipped.push({ taskId, reason: 'task-run-not-terminal' });
         continue;
@@ -639,10 +658,14 @@ export function linkTaskObservability(options = {}) {
           scope: sharedTurn ? 'shared-turn' : 'turn-reference'
         });
       }
-      writeTask(filePath, task, 'observability.linked');
+      writeTask(filePath, task, 'observability.linked', lock);
       linked.push({ taskId, scope: sharedTurn ? 'shared-turn' : 'turn-reference' });
     } catch (error) {
       skipped.push({ taskId, reason: error.message });
+    } finally {
+      if (lock) {
+        releaseTaskRunLock(lock);
+      }
     }
   }
   return { linked, skipped };
@@ -781,7 +804,7 @@ function taskStateLeaseGeneration(stateRoot, taskId, worktreeLease) {
     const { eventHash, ...unsignedEvent } = event;
     const task = event?.eventType === 'task.created' ? event.data?.task : null;
     const binding = task?.coordination?.worktreeLease;
-    const validEvent = event?.schemaVersion === 1
+    const validEvent = [1, 2].includes(event?.schemaVersion)
       && event?.sequence === 1
       && event?.taskId === taskId
       && event?.previousEventHash === null
@@ -810,7 +833,7 @@ function taskStateLeaseGeneration(stateRoot, taskId, worktreeLease) {
   }
 }
 
-export function startTask(options = {}) {
+function startTaskLocked(options = {}) {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
   const taskId = options.taskId ?? 'task-' + new Date().toISOString().replace(/[-:.TZ]/g, '')
@@ -957,7 +980,7 @@ export function startTask(options = {}) {
       }]
     };
     assertTaskWorktreeLease(task, { stateRoot });
-    writeTask(filePath, task, 'task.created');
+    writeTask(filePath, task, 'task.created', options.taskRunLock);
     assertTaskWorktreeLease(task, { stateRoot });
     linkTaskRun({ stateRoot, rootTaskId: rootTask.rootTaskId, taskId });
     rootLinked = true;
@@ -996,7 +1019,7 @@ export function startTask(options = {}) {
               '正式 TaskRun 首事件已持久化；为避免并发删除事件，保留租约并要求独立 state-repair'
             );
           } else {
-            removeNewTaskRun({ stateRoot, taskId });
+            removeNewTaskRun({ stateRoot, taskId, lock: options.taskRunLock });
           }
         } else if (ownTaskState) {
           taskRollbackSucceeded = false;
@@ -1055,42 +1078,53 @@ export function startTask(options = {}) {
   }
 }
 
+export function startTask(options = {}) {
+  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
+  const taskId = options.taskId ?? 'task-' + new Date().toISOString().replace(/[-:.TZ]/g, '')
+    + '-' + crypto.randomUUID().slice(0, 8);
+  return withTaskRunMutationLock({ ...options, stateRoot, taskId }, ({ lock }) => (
+    startTaskLocked({ ...options, stateRoot, taskId, taskRunLock: lock })
+  ));
+}
+
 export function gateTask(options = {}) {
   if (!options.taskId) {
     throw new Error('缺少 taskId');
   }
-  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
-  const filePath = taskPath(stateRoot, options.taskId);
-  const task = readTask(filePath);
-  assertTaskIsMutable(task);
-  assertTaskWorktreeLease(task, { stateRoot });
-  const previousGate = task.decisionGate;
-  const decisionGate = evaluateDecisionGate(authorityGateInput(task, options.gate));
-  if (previousGate?.decisionContextHash === decisionGate.decisionContextHash) {
-    decisionGate.resolution = previousGate.resolution ?? null;
-  }
-  task.schemaVersion = Math.max(Number(task.schemaVersion ?? 0), 3);
-  task.decisionGate = decisionGate;
-  writeTask(filePath, task, 'decision-gate.evaluated');
-  return { task, filePath, stateRoot };
+  return withTaskRunMutationLock(options, ({ stateRoot, lock }) => {
+    const filePath = taskPath(stateRoot, options.taskId);
+    const task = readTask(filePath, lock);
+    assertTaskIsMutable(task);
+    assertTaskWorktreeLease(task, { stateRoot });
+    const previousGate = task.decisionGate;
+    const decisionGate = evaluateDecisionGate(authorityGateInput(task, options.gate));
+    if (previousGate?.decisionContextHash === decisionGate.decisionContextHash) {
+      decisionGate.resolution = previousGate.resolution ?? null;
+    }
+    task.schemaVersion = Math.max(Number(task.schemaVersion ?? 0), 3);
+    task.decisionGate = decisionGate;
+    writeTask(filePath, task, 'decision-gate.evaluated', lock);
+    return { task, filePath, stateRoot };
+  });
 }
 
 export function confirmTask(options = {}) {
   if (!options.taskId) {
     throw new Error('缺少 taskId');
   }
-  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
-  const filePath = taskPath(stateRoot, options.taskId);
-  const task = readTask(filePath);
-  assertTaskIsMutable(task);
-  assertTaskWorktreeLease(task, { stateRoot });
-  task.decisionGate = resolveDecisionGate(task.decisionGate, {
-    decision: options.decision,
-    decisionContextHash: options.decisionContextHash,
-    note: options.note
+  return withTaskRunMutationLock(options, ({ stateRoot, lock }) => {
+    const filePath = taskPath(stateRoot, options.taskId);
+    const task = readTask(filePath, lock);
+    assertTaskIsMutable(task);
+    assertTaskWorktreeLease(task, { stateRoot });
+    task.decisionGate = resolveDecisionGate(task.decisionGate, {
+      decision: options.decision,
+      decisionContextHash: options.decisionContextHash,
+      note: options.note
+    });
+    writeTask(filePath, task, 'decision-gate.resolved', lock);
+    return { task, filePath, stateRoot };
   });
-  writeTask(filePath, task, 'decision-gate.resolved');
-  return { task, filePath, stateRoot };
 }
 
 function releaseTerminalTaskLease(task, stateRoot) {
@@ -1114,7 +1148,7 @@ function finishTaskLocked(options = {}) {
   }
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
   const filePath = taskPath(stateRoot, options.taskId);
-  const task = readTask(filePath);
+  const task = readTask(filePath, options.taskRunLock);
   const status = options.status;
   if (!TERMINAL_STATUSES.has(status)) {
     throw new Error('finish status 值无效');
@@ -1314,7 +1348,7 @@ function finishTaskLocked(options = {}) {
   if (observability?.available) {
     task.evidence.push({ type: 'observability', taskId: options.turnId, confidence: 'actual' });
   }
-  writeTask(filePath, task, 'task.finished');
+  writeTask(filePath, task, 'task.finished', options.taskRunLock);
   const rootOutcome = task.rootTaskId
     ? recordTaskRunOutcome({ stateRoot, rootTaskId: task.rootTaskId, taskId: task.taskId })
     : null;
@@ -1334,17 +1368,9 @@ export function finishTask(options = {}) {
   if (!options.taskId) {
     throw new Error('缺少 taskId');
   }
-  const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
-  const lock = acquireTaskRunLock({
-    stateRoot,
-    taskId: options.taskId,
-    timeoutMs: options.finishLockTimeoutMs
-  });
-  try {
-    return finishTaskLocked({ ...options, stateRoot });
-  } finally {
-    releaseTaskRunLock(lock);
-  }
+  return withTaskRunMutationLock(options, ({ stateRoot, lock }) => (
+    finishTaskLocked({ ...options, stateRoot, taskRunLock: lock })
+  ));
 }
 
 export function showTask(options = {}) {

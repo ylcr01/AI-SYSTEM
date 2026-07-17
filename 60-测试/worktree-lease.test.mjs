@@ -775,7 +775,7 @@ test('formal lifecycle has one concurrent writer, rolls back dirty start, and re
   assert.equal(JSON.parse(run(['lease-show', '--cwd', repository]).stdout).status, 'available');
 });
 
-test('same stateRoot and taskId concurrent starts cannot delete the winning generation', async () => {
+test('same stateRoot and taskId starts preserve the winner and stop before a loser lease', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-worktree-task-generation-'));
   const stateRoot = path.join(directory, 'state');
   const registry = prepareRegistry(directory);
@@ -821,22 +821,9 @@ test('same stateRoot and taskId concurrent starts cannot delete the winning gene
     loserRepository,
     { verifyFilesystem: false }
   ));
-  const loserHistoryIds = fs.readdirSync(loserLeasePaths.historyDirectory);
-  assert.equal(loserHistoryIds.length, 1);
-  const loserOwner = JSON.parse(fs.readFileSync(path.join(
-    loserLeasePaths.historyDirectory,
-    loserHistoryIds[0],
-    'owner.json'
-  ), 'utf8'));
-  const loserRelease = JSON.parse(fs.readFileSync(path.join(
-    loserLeasePaths.releaseRecordsDirectory,
-    loserHistoryIds[0] + '.json'
-  ), 'utf8'));
-  assert.equal(loserOwner.taskId, taskId);
-  assert.equal(loserOwner.rootTaskId, loserRoot);
-  assert.equal(loserRelease.ownerRecordHash, loserOwner.recordHash);
-  assert.equal(loserRelease.reason, 'start-rollback');
-  assert.equal(loserRelease.evidenceReference, 'lifecycle:start-rollback');
+  assert.equal(fs.existsSync(loserLeasePaths.activeDirectory), false);
+  assert.equal(fs.existsSync(loserLeasePaths.historyDirectory), false);
+  assert.equal(fs.existsSync(loserLeasePaths.releaseRecordsDirectory), false);
 
   const gated = run([
     'gate', '--state-root', stateRoot, '--task-id', taskId,

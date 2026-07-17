@@ -43,7 +43,7 @@ Windows 正式启动对 worktree、git-dir、common-dir 和 `stateRoot` 通过 `
 
 | 阶段 | schema 6 正式 TaskRun 行为 | 失败语义 |
 | --- | --- | --- |
-| `start` | 解析真实 worktree 身份，原子取得租约，再捕获干净 Git 基线并创建、关联 TaskRun；相同 `stateRoot/taskId` 的失败启动只识别本次 owner 代际 | 冲突、损坏、非本机卷或不干净起点均失败；首事件尚未写入时可归档租约，`task.created` 一旦持久化就不做并发删除，保留租约和现场并要求 `state-repair` |
+| `start` | 先取得同一 `stateRoot/taskId` 的 TaskRun 代际锁，再解析真实 worktree 身份并取得工作树租约，随后捕获干净 Git 基线并创建、关联 TaskRun；相同 taskId 的失败启动在工作树租约前停止，不产生失败方租约 | TaskRun 已存在、短锁冲突、工作树租约冲突、损坏、非本机卷或不干净起点均失败；首事件尚未写入时可归档本次工作树租约，`task.created` 一旦持久化就不做并发删除，保留租约和现场并要求 `state-repair` |
 | `gate` | 写入门禁前比较当前 `taskId/rootTaskId/leaseId/ownerRecordHash/stateRoot/identityHash` | 缺失、损坏、正在释放或 owner 变化时不写门禁 |
 | `confirm` | 写入确认前重新比较租约 | 同上 |
 | `finish completed` | 检查前比较租约；检查和快照通过后记录终态，但继续持有租约 | 门禁、范围、检查、快照或 RootTask 终态记录失败时保留租约 |
@@ -106,6 +106,8 @@ node ./40-脚本/task-lifecycle.mjs lease-recover `
 
 本机制当前能硬性约束的是“正式 V1 生命周期准入”：同一实际 worktree 同时只能有一个正式 TaskRun owner。它不能阻止同一系统用户在编辑器、终端、其他 AI 会话或自定义脚本中直接修改文件；真正的文件系统强隔离仍需宿主沙箱、独立账户、容器或强制 worktree。
 
+TaskRun 事件存储另有一把位于 `stateRoot/task-run-locks` 的本机代际锁。它把 `start/gate/confirm/finish/observability`、直接事件追加、首事件回滚和 current view 修复串行化，并用永久非空 history 阻止旧释放者或死亡回收者触碰新 owner。事件最终路径通过同一 `stateRoot` 文件系统的硬链接能力不可覆盖发布；文件系统不支持硬链接时失败关闭，不降级为可覆盖写入。未持锁的底层追加必须提交预期前序事件哈希，链头变化时失败关闭。新写入的 TaskRun event schema 2 还会限制各事件可修改的顶层字段并拒绝终态回退；既有 event schema 1 保持可读，但不据此把历史异常宣称为有效新行为。该 history 是协调 tombstone，当前没有可安全删除或压缩它的自动维护器；直接清空会重新打开迟到旧操作的 ABA 窗口。旧 schema 1 单文件锁不会在普通取得路径并发迁移，必须在确认静默的独立 `state-repair` 中处理。该锁与工作树租约解决的是两个不同边界，均不能证明 RootTask、请求、共享 outcome 或多机事务安全。
+
 以下内容不由本租约证明，必须单独实现或验证：
 
 - 同一 `rootTaskId` 跨 linked worktree 的并行 link、finish、deliver、risk 和 acceptance 事务；
@@ -113,6 +115,7 @@ node ./40-脚本/task-lifecycle.mjs lease-recover `
 - request intake 的并发接收和决定；
 - 多机共享、网络分区、分布式 fencing token、公平队列和自动心跳；
 - `.git/ai-rd-os` 租约历史的备份、保留期限和灾难恢复；
+- `stateRoot/task-run-locks/.records` 的备份、容量观测和保持 tombstone 非空的安全压缩协议；
 - 基于可信宿主 session 的“同一 TaskRun 只能由一个 AI 会话执行”。
 - 租约取得、释放与人工恢复不是 TaskRun/RootTask 追加事件，尚不进入 `metrics-report` 或统一事件完整性检查；
 - worktree 或 git-dir 移动后的自动身份迁移，以及租约目录被同一系统用户恶意改写时的安全防护。
@@ -132,7 +135,7 @@ AI 在正式任务内自动完成身份解析、取得、逐阶段校验、正�
 
 ## 8. 验证证据解释
 
-当前未提交候选的 `60-测试/worktree-lease.test.mjs` 可复现结果为 9 passed、0 failed。机械覆盖包括：路径和 `stateRoot` 身份、真实复制状态后的 CLI gate 失败关闭、旧 owner 不自动抢占、损坏或空 active 失败关闭、release/acquire 过渡与旧释放者重放、linked worktree、schema 5 兼容、事件前启动孤儿的安全释放、仅 `task.created` 启动孤儿的保留现场失败关闭、确认/脏树/进程存活恢复门禁、两个真实子进程争抢同一 worktree、相同 `stateRoot/taskId` 跨 worktree 的启动代际回滚及失败方释放证据，以及正式 finish/deliver 时序。它仍不是真实 V1 用户样本，也不能证明多会话、多机或长期净收益；最终数字以本 TaskRun 冻结后的验证记录为准。
+当前候选的 `60-测试/worktree-lease.test.mjs` 与 `60-测试/task-run-store.test.mjs` 机械覆盖包括：工作树路径和 `stateRoot` 身份、旧 owner 不自动抢占、损坏或空 active 失败关闭、worktree release/acquire 过渡、linked worktree、schema 5 兼容、启动孤儿恢复、正式 finish/deliver 时序、同 taskId 失败方在工作树租约前停止、TaskRun 旧 release/reclaimer 的确定性交错、死亡 owner、并发 gate、current view 恢复和终态回退拒绝。它们仍不是真实 V1 用户样本，也不能证明多会话、多机或长期净收益；最终数量和结果以本 TaskRun 冻结后的验证记录为准。
 
 owner 和 release 的 SHA-256 哈希用于发现意外损坏和不一致，不是签名、MAC 或对同一系统用户的对抗性防篡改。租约文件目前也没有独立备份、签名日志或统一事件采集器。
 

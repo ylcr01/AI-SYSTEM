@@ -10,8 +10,8 @@
 
 | 类型 | 本轮事实 |
 | --- | --- |
-| 已提交 Git 基线 | `c0e51cd32942454305796930a15d21ca447cfcb2` 已保护 TaskRun 事件变更，但尚未保护 RootTask 变更。 |
-| 当前工作树候选 | 本文所在候选引入 RootTask 代际锁、候选状态机预校验、完整 pending 写入、最终路径不可覆盖发布和创建回滚哈希绑定。最终身份以包含本文的本地提交为准。 |
+| 已提交 Git 基线 | `97589305ae2201b9a31c593259ca6ce46d7b3b20` 已提交 RootTask 代际锁、候选状态机预校验、完整 pending 写入、最终路径不可覆盖发布和创建回滚哈希绑定。 |
+| 当前工作树候选 | 当前后续候选不改变本文 RootTask 协议；它为 Request 增加局部创建恢复，详见 [18-Request事件并发与创建恢复.md](18-Request事件并发与创建恢复.md)。最终身份以 Git 历史为准。 |
 | 文档宣称 | 本文描述候选实现的协议、适用边界和恢复要求；不能替代代码、事件文件或可复现运行结果。 |
 | 可复现运行结果 | 临时状态目录中的机械并发与故障注入测试通过；当前本机 15 个既有 RootTask 在候选代码下均可读取。两者分别是机械测试和状态快照。 |
 | 长期目标 | 形成可恢复的 Request、RootTask、TaskRun、Outcome、交付和外部副作用闭环，并以真实 V1 cohort 证明净收益。当前尚未达到。 |
@@ -62,7 +62,7 @@
 5. 以 `wx` 写入唯一 pending 文件；
 6. 在同一文件系统中用硬链接把完整 inode 发布到最终序号路径；
 7. 最终路径存在时失败且不覆盖；发布成功后尽力删除 pending；
-8. 释放 owner，把旧代际原子归档到永久非空 history。
+8. 释放 owner，把旧代际原子归档到永久非空 history；Windows 瞬时 `EPERM` 只在 active 仍精确匹配同一 token/record hash 时有界重试。
 
 当前支持边界是本机、同一 `stateRoot`、支持所用目录原子重命名和同卷硬链接语义的文件系统。硬链接不受支持、active owner 损坏、owner 路径绑定错误或无法安全判断远端主机 owner 时均失败关闭。当前没有 `fsync` 级断电持久性证明。
 
@@ -83,7 +83,7 @@ TaskRun mutation lock
 - `start` 仍是先写 TaskRun、再关联 RootTask；
 - `finish` 仍是先写 TaskRun 终态、再投影 RootTask；
 - `deliver` 的 RootTask 事件和工作树租约释放仍是两个持久步骤；
-- Request、RootTask、共享 `outcomes.jsonl` 和演化输入尚无统一提交日志。
+- Request→RootTask 已有局部主动事务恢复日志，但仍非原子事务；TaskRun、RootTask、共享 `outcomes.jsonl` 和演化输入尚无统一提交日志。
 
 因此进程在步骤之间崩溃时，重试可以处理已实现的幂等路径，但当前没有后台协调器自动发现和修复所有半完成跨对象操作。
 
@@ -93,6 +93,7 @@ TaskRun mutation lock
 | --- | --- | --- |
 | 同机 owner 进程仍存活 | 等待至超时 | 不删除 active；确认真实 owner 是否仍在工作。 |
 | 同机 owner PID 已死亡且 owner 完整 | 归档旧代际后自动重试取得 | history 必须保留，迟到 release 只能命中旧代际。 |
+| active→history 在 Windows 瞬时返回 `EPERM` | 精确 owner 未变化时短暂有界重试 | owner 改变、内容损坏或超时后立即失败，不得用重试误退役新代际。 |
 | owner 来自另一 hostname | 视为仍存活并失败关闭 | 当前没有多机 fencing；需独立 `state-repair` 核验，不能猜测回收。 |
 | active/owner 内容损坏或路径身份不匹配 | 失败关闭并保留证据 | 先备份状态、核验事件链和进程，再执行受控修复。 |
 | pending 残留、最终事件已存在且完整 | pending 不是权威状态 | 核验无 active writer 和最终事件后，可在独立修复任务中清理。 |
@@ -110,14 +111,15 @@ TaskRun mutation lock
 | --- | --- | --- | --- |
 | `node --test 60-测试/root-task.test.mjs` | 14/14 通过 | 临时目录中预算并发、冲突排除、最终路径不覆盖、首事件发布失败重试、代际重放、错误绑定、回滚哈希和既有 RootTask 行为 | 真实 V1 cohort、长时间运行、多机或断电恢复 |
 | `node --test 60-测试/task-run-store.test.mjs` | 15/15 通过 | 通用代际锁抽取未破坏 TaskRun 事件链机械行为 | RootTask 与所有外部对象的事务一致性 |
-| `node --test 60-测试/request-intake.test.mjs` | 2/2 通过 | 请求创建失败回滚的新哈希参数未破坏现有请求用例 | 请求去重/决策并发已经安全 |
+| `node --test 60-测试/request-intake.test.mjs` | 后续候选 21/21 通过；与 RootTask、TaskRun、worktree lease 联合回归 59/59 | Request 并发、迁移、不可覆盖发布、同步失败回滚、canonical Root 代际锁定和进程崩溃恢复的机械行为 | 宿主总体、多机/断电或真实任务效果 |
 | 逐个运行 `root-show` | 当前 15/15 可读取 | 此刻本机既有 RootTask 链可由候选代码解析 | 过去没有丢事件、未来不会损坏或业务结果正确 |
 
 上述测试是机械和故障注入证据；15 个对象是可变运行状态快照。二者都不是“真实 V1 已经稳定”的证据。真实效果仍需以有效 Request→RootTask→TaskRun→交付→风险→用户验收 cohort 观察，且宿主总体捕获缺失时正式总体指标继续为 `unavailable`。
 
 ## 8. 本轮明确未关闭的 P0
 
-- Request 精确去重、不可变决策和 Request↔RootTask 创建没有统一锁或事务日志；
+- Request 已有本机全局锁、不可变事件和 Request→RootTask 主动恢复日志，但没有后台、多机、断电持久性或跨全部生命周期对象的原子事务；
+- Request 的损坏、未知或绑定冲突 active 会使全局 recover-all 失败关闭并阻断该 `stateRoot` 的全部 Request 变更，doctor/quarantine 尚未实现；
 - `outcomes.jsonl` 仍是可重复追加的兼容投影，尚不能由 TaskRun/RootTask 权威事件自动对账重建；
 - 演化 evaluator 仍可能把重复或不存在的旧 Outcome 当作独立样本，不能据此证明有效晋升；
 - metrics 扫描尚需对单个坏 RootTask 做隔离和高水位快照，避免一个坏对象阻断全部报告；

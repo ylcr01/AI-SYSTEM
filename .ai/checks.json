@@ -100,6 +100,7 @@
       "impacts": [
         "40-脚本/lib/atomic-file.mjs",
         "40-脚本/lib/generation-lock.mjs",
+        "40-脚本/lib/request-intake-lock.mjs",
         "40-脚本/lib/root-task-lock.mjs",
         "40-脚本/lib/root-task.mjs",
         "40-脚本/lib/request-intake.mjs",

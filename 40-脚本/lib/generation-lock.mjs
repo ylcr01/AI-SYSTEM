@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const LOCK_POLL_INTERVAL_MS = 25;
+const LOCK_RETIRE_RETRY_TIMEOUT_MS = 2000;
 const LOCK_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 const LOCK_OWNER_FILE = 'owner.json';
 
@@ -175,40 +176,59 @@ export function createGenerationLockManager(configuration = {}) {
     const targetHistoryDirectory = historyDirectory(stateRoot, id);
     const historyPath = historyPathFor(stateRoot, id, observed.token);
     fs.mkdirSync(targetHistoryDirectory, { recursive: true, mode: 0o700 });
-    if (fs.existsSync(historyPath)) {
-      assertArchivedGeneration(historyPath, observed);
-      const current = readLock(filePath);
-      if (current.status === 'active' && current.owner.token === observed.token) {
-        throw new Error(label + ' 锁同一代际同时存在于 active 和 history');
-      }
-      return { retired: false, reason: 'already-retired', historyPath };
-    }
-    const current = readLock(filePath);
-    if (current.status === 'missing') {
-      return { retired: false, reason: 'missing', historyPath: null };
-    }
-    if (current.status !== 'active') {
-      throw new Error(label + ' 锁记录损坏，拒绝自动释放或回收: ' + filePath);
-    }
-    if (current.owner.token !== observed.token
-      || current.owner.recordHash !== observed.recordHash) {
-      return { retired: false, reason: 'owner-changed', historyPath: null };
-    }
-    try {
-      fs.renameSync(filePath, historyPath);
-    } catch (error) {
+    let retryDeadline = null;
+    while (true) {
       if (fs.existsSync(historyPath)) {
         assertArchivedGeneration(historyPath, observed);
+        const current = readLock(filePath);
+        if (current.status === 'active' && current.owner.token === observed.token) {
+          throw new Error(label + ' 锁同一代际同时存在于 active 和 history');
+        }
         return { retired: false, reason: 'already-retired', historyPath };
       }
-      const after = readLock(filePath);
-      if (after.status === 'missing') {
+      const current = readLock(filePath);
+      if (current.status === 'missing') {
         return { retired: false, reason: 'missing', historyPath: null };
       }
-      if (after.status === 'active' && after.owner.token !== observed.token) {
+      if (current.status === 'corrupt' && retryDeadline && Date.now() < retryDeadline) {
+        waitForLock();
+        continue;
+      }
+      if (current.status !== 'active') {
+        throw new Error(label + ' 锁记录损坏，拒绝自动释放或回收: ' + filePath);
+      }
+      if (current.owner.token !== observed.token
+        || current.owner.recordHash !== observed.recordHash) {
         return { retired: false, reason: 'owner-changed', historyPath: null };
       }
-      throw error;
+      try {
+        fs.renameSync(filePath, historyPath);
+        break;
+      } catch (error) {
+        if (fs.existsSync(historyPath)) {
+          assertArchivedGeneration(historyPath, observed);
+          return { retired: false, reason: 'already-retired', historyPath };
+        }
+        const after = readLock(filePath);
+        if (after.status === 'missing') {
+          return { retired: false, reason: 'missing', historyPath: null };
+        }
+        if (after.status === 'active' && after.owner.token !== observed.token) {
+          return { retired: false, reason: 'owner-changed', historyPath: null };
+        }
+        if (error?.code === 'EPERM'
+          && (after.status === 'corrupt'
+            || (after.status === 'active'
+              && after.owner.token === observed.token
+              && after.owner.recordHash === observed.recordHash))) {
+          retryDeadline ??= Date.now() + LOCK_RETIRE_RETRY_TIMEOUT_MS;
+          if (Date.now() < retryDeadline) {
+            waitForLock();
+            continue;
+          }
+        }
+        throw error;
+      }
     }
     assertArchivedGeneration(historyPath, observed);
     return { retired: true, reason: null, historyPath };

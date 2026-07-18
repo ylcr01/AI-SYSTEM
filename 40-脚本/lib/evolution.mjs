@@ -1,16 +1,32 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { aggregateRecords, groupByCohort, readOutcomeRecords } from './evaluation.mjs';
+import { atomicWriteFile } from './atomic-file.mjs';
+import { aggregateRecords, groupByCohort } from './evaluation.mjs';
 import { assertEvolutionTargetsAllowed } from './authority-baseline.mjs';
+import {
+  outcomeProjectionPath,
+  readAuthoritativeOutcomeProjection
+} from './outcome.mjs';
 import { findGitRoot, runGit, SYSTEM_ROOT } from './registry.mjs';
-import { readTaskRun } from './task-run-store.mjs';
+import { listRequests } from './request-intake.mjs';
+import { readRootTask, reconcileTaskRunOutcomes } from './root-task.mjs';
+import { readServiceScopes } from './service-scope.mjs';
+import {
+  readTaskRunAuthority,
+  taskRunFinishedEvent
+} from './task-run-store.mjs';
+import { inspectWorktreeLeaseHistory } from './worktree-lease.mjs';
 
 const TARGET_TYPES = new Set(['workflow', 'skill', 'policy', 'check', 'knowledge', 'template']);
 const SCOPES = new Set(['project', 'template', 'system']);
 const RISKS = new Set(['low', 'medium', 'high']);
 const EVIDENCE_STATUSES = new Set(['completed', 'failed', 'blocked']);
+const FORMAL_MINIMUM_SAMPLES = 5;
+const MECHANICAL_COMPATIBILITY_REASON = 'test';
+const MECHANICAL_FIXTURE_KIND = 'ai-rd-evolution-mechanical-fixture';
 const HIGHER_IS_BETTER = new Set([
   'completionRate',
   'firstPassRate',
@@ -32,9 +48,106 @@ function hashFile(filePath) {
   return hash(fs.readFileSync(filePath));
 }
 
-function writeJson(filePath, value) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(value, null, 2) + '\n', 'utf8');
+function isPathInside(parentPath, childPath) {
+  const relativePath = path.relative(parentPath, childPath);
+  return relativePath !== ''
+    && !relativePath.startsWith('..' + path.sep)
+    && relativePath !== '..'
+    && !path.isAbsolute(relativePath);
+}
+
+function assertMechanicalFixtureIsolation(stateRoot, repositoryRoot, expected = null) {
+  if (!fs.existsSync(stateRoot) || !fs.existsSync(repositoryRoot)) {
+    throw new Error('mechanical-test 只能使用已存在的隔离测试 stateRoot 和 repository');
+  }
+  const temporaryRoot = fs.realpathSync.native(os.tmpdir());
+  const actualStateRoot = fs.realpathSync.native(stateRoot);
+  const actualRepositoryRoot = fs.realpathSync.native(repositoryRoot);
+  if (!isPathInside(temporaryRoot, actualStateRoot)
+    || !isPathInside(temporaryRoot, actualRepositoryRoot)) {
+    throw new Error('mechanical-test 只能在系统临时目录的 disposable fixture 中运行');
+  }
+  const stateRelative = path.relative(temporaryRoot, actualStateRoot);
+  const repositoryRelative = path.relative(temporaryRoot, actualRepositoryRoot);
+  const stateFixtureName = stateRelative.split(path.sep)[0];
+  const repositoryFixtureName = repositoryRelative.split(path.sep)[0];
+  if (!stateFixtureName.startsWith('ai-rd-evolution-')
+    || stateFixtureName.toLowerCase() !== repositoryFixtureName.toLowerCase()
+    || stateRelative.split(path.sep).length < 2
+    || repositoryRelative.split(path.sep).length < 2
+    || canonicalPath(actualStateRoot) === canonicalPath(actualRepositoryRoot)) {
+    throw new Error('mechanical-test 的 stateRoot 和 repository 必须位于同一 disposable fixture 根下');
+  }
+  const fixture = {
+    schemaVersion: 1,
+    kind: MECHANICAL_FIXTURE_KIND,
+    fixtureRoot: fs.realpathSync.native(path.join(temporaryRoot, stateFixtureName)),
+    stateRoot: actualStateRoot,
+    repositoryRoot: actualRepositoryRoot,
+    gitDir: fs.realpathSync.native(runGitRequired(
+      actualRepositoryRoot,
+      ['rev-parse', '--absolute-git-dir'],
+      '无法读取 mechanical-test git-dir'
+    )),
+    gitCommonDir: null
+  };
+  const gitCommonDir = runGitRequired(
+    actualRepositoryRoot,
+    ['rev-parse', '--git-common-dir'],
+    '无法读取 mechanical-test git-common-dir'
+  );
+  fixture.gitCommonDir = fs.realpathSync.native(path.isAbsolute(gitCommonDir)
+    ? gitCommonDir
+    : path.resolve(actualRepositoryRoot, gitCommonDir));
+  if (!isPathInside(fixture.fixtureRoot, fixture.gitDir)
+    || !isPathInside(fixture.fixtureRoot, fixture.gitCommonDir)) {
+    throw new Error('mechanical-test 的 git-dir 和 git-common-dir 必须位于 disposable fixture 内');
+  }
+  if (expected && (expected.schemaVersion !== fixture.schemaVersion
+    || expected.kind !== fixture.kind
+    || canonicalPath(expected.fixtureRoot) !== canonicalPath(fixture.fixtureRoot)
+    || canonicalPath(expected.stateRoot) !== canonicalPath(fixture.stateRoot)
+    || canonicalPath(expected.repositoryRoot) !== canonicalPath(fixture.repositoryRoot)
+    || canonicalPath(expected.gitDir) !== canonicalPath(fixture.gitDir)
+    || canonicalPath(expected.gitCommonDir) !== canonicalPath(fixture.gitCommonDir))) {
+    throw new Error('mechanical-test fixture 与提案创建时冻结的隔离边界不一致');
+  }
+  return fixture;
+}
+
+function resolveProposalEvidenceClass(stateRoot, proposal, compatibilityReason) {
+  if (compatibilityReason
+    && compatibilityReason !== MECHANICAL_COMPATIBILITY_REASON) {
+    throw new Error('compatibility-reason 只允许 test');
+  }
+  const evidenceClass = proposal.evidencePolicy?.evidenceClass ?? 'formal-effect';
+  if (!['formal-effect', 'mechanical-test'].includes(evidenceClass)) {
+    throw new Error('提案 evidencePolicy 无效');
+  }
+  if (evidenceClass === 'formal-effect' && compatibilityReason) {
+    throw new Error('正式提案不能通过 compatibility-reason 重标为 mechanical-test');
+  }
+  if (evidenceClass === 'mechanical-test'
+    && compatibilityReason !== MECHANICAL_COMPATIBILITY_REASON) {
+    throw new Error('mechanical-test 提案必须显式传 --compatibility-reason test');
+  }
+  if (evidenceClass === 'mechanical-test') {
+    assertMechanicalFixtureIsolation(
+      stateRoot,
+      proposal.target?.repository?.root,
+      proposal.evidencePolicy?.mechanicalFixture
+    );
+  }
+  return evidenceClass;
+}
+
+function writeJson(filePath, value, options = {}) {
+  atomicWriteFile(
+    filePath,
+    JSON.stringify(value, null, 2) + '\n',
+    path.join(path.dirname(filePath), '.pending'),
+    { replace: options.replace !== false }
+  );
 }
 
 function readJson(filePath) {
@@ -64,6 +177,7 @@ function renderProposalMarkdown(proposal, experiment = null) {
     '- 状态：`' + proposal.status + '`',
     '- 风险：`' + (proposal.risk ?? 'unavailable') + '`',
     '- 目标：`' + (proposal.target?.type ?? 'unavailable') + '/' + (proposal.target?.scope ?? 'unavailable') + '`',
+    '- 证据策略：`' + (proposal.evidencePolicy?.evidenceClass ?? 'unavailable') + '`',
     '- 创建时间：' + (proposal.createdAt ?? 'unavailable'),
     '- 更新时间：' + (proposal.updatedAt ?? 'unavailable'),
     '- 状态说明：' + (proposal.statusReason ?? 'unavailable'),
@@ -98,6 +212,8 @@ function renderProposalMarkdown(proposal, experiment = null) {
   }
   if (experiment) {
     lines.push('- 实验：`' + experiment.experimentId + '`');
+    lines.push('- 证据类别：`' + (experiment.evidenceClass ?? 'unavailable') + '`');
+    lines.push('- cohort 事前分配：`' + (experiment.cohortAssignment?.status ?? 'unavailable') + '`');
     lines.push('- 样本门槛：每个 variant ' + experiment.minimumSamples + ' 个');
     lines.push('- 可比 cohort：' + experiment.comparisons.length);
     lines.push('- 证据不足 cohort：' + experiment.insufficient.length);
@@ -159,18 +275,34 @@ function requiredEvidence(scope) {
 }
 
 function loadEvidence(stateRoot, taskIds) {
-  return taskIds.map((taskId) => {
+  const evidence = taskIds.map((taskId) => {
     const filePath = path.join(stateRoot, 'task-runs', taskId + '.json');
-    const task = readTaskRun({ stateRoot, taskId }).task;
+    const snapshot = readTaskRunAuthority({ stateRoot, taskId });
+    const task = snapshot.task;
     if (task.taskId !== taskId) {
       throw new Error('TaskRun 身份不一致: ' + taskId);
     }
     if (!EVIDENCE_STATUSES.has(task.status)) {
       throw new Error('TaskRun 尚不能作为演化证据: ' + taskId + ' (' + task.status + ')');
     }
+    const finishedEvent = taskRunFinishedEvent(snapshot);
+    if (!task.rootTaskId) {
+      throw new Error('演化证据 TaskRun 缺少 RootTask: ' + taskId);
+    }
+    const root = readRootTask({ stateRoot, rootTaskId: task.rootTaskId }).rootTask;
+    const rootResult = root.outcome.taskRuns.results.find((item) => item.taskId === taskId);
+    if (rootResult?.status !== task.status
+      || rootResult?.finishedAt !== task.finishedAt
+      || rootResult?.taskFinishedEventHash !== finishedEvent.eventHash
+      || rootResult?.sourceConfidence !== 'actual') {
+      throw new Error('演化证据 TaskRun 与 RootTask 源事件绑定不一致: ' + taskId);
+    }
     return {
       taskId,
+      rootTaskId: task.rootTaskId,
       taskRunPath: filePath,
+      taskFinishedEventHash: finishedEvent.eventHash,
+      rootTaskEventHash: root.lastEventHash,
       status: task.status,
       variant: task.variant ?? 'baseline',
       taskType: task.classification?.taskType?.value ?? null,
@@ -183,6 +315,16 @@ function loadEvidence(stateRoot, taskIds) {
       finishedAt: task.finishedAt ?? null
     };
   });
+  const roots = new Map();
+  for (const item of evidence) {
+    const existing = roots.get(item.rootTaskId);
+    if (existing) {
+      throw new Error('同一 RootTask 不能重复凑出演化提案证据: '
+        + item.rootTaskId + ' (' + existing + ', ' + item.taskId + ')');
+    }
+    roots.set(item.rootTaskId, item.taskId);
+  }
+  return evidence;
 }
 
 function captureTargets(cwd, values) {
@@ -202,6 +344,10 @@ function captureTargets(cwd, values) {
 export function createProposal(options = {}) {
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
   const cwd = path.resolve(options.cwd ?? SYSTEM_ROOT);
+  if (options.compatibilityReason
+    && options.compatibilityReason !== MECHANICAL_COMPATIBILITY_REASON) {
+    throw new Error('propose compatibility-reason 只允许 test');
+  }
   if (!TARGET_TYPES.has(options.targetType)) {
     throw new Error('targetType 值无效');
   }
@@ -217,12 +363,22 @@ export function createProposal(options = {}) {
   if (!options.rollbackPlan) {
     throw new Error('rollbackPlan 不能为空');
   }
+  if (options.candidateRef && !options.candidateVariant) {
+    throw new Error('绑定 candidate ref 时必须同时声明 candidate variant');
+  }
   const targetFiles = splitValues(options.targetFiles);
   if (targetFiles.length === 0) {
     throw new Error('至少需要一个 target file');
   }
   const targets = captureTargets(cwd, targetFiles);
   assertEvolutionTargetsAllowed(targets);
+  const repository = captureRepositoryArtifacts(targets, options.candidateRef ?? null);
+  const evidenceClass = options.compatibilityReason === MECHANICAL_COMPATIBILITY_REASON
+    ? 'mechanical-test'
+    : 'formal-effect';
+  const mechanicalFixture = evidenceClass === 'mechanical-test'
+    ? assertMechanicalFixtureIsolation(stateRoot, repository.repositoryRoot)
+    : null;
   const taskIds = [...new Set(splitValues(options.evidenceTaskIds))];
   const evidence = loadEvidence(stateRoot, taskIds);
   const minimumEvidence = requiredEvidence(options.scope);
@@ -238,7 +394,7 @@ export function createProposal(options = {}) {
     sha256: target.sha256
   }))));
   const proposal = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     proposalId,
     createdAt: new Date().toISOString(),
     updatedAt: null,
@@ -249,18 +405,29 @@ export function createProposal(options = {}) {
     target: {
       type: options.targetType,
       scope: options.scope,
-      files: targets
+      files: targets,
+      repository: {
+        root: repository.repositoryRoot,
+        identity: repository.identity
+      }
     },
     problem: options.problem,
     hypothesis: options.hypothesis,
     evidence,
+    evidencePolicy: {
+      schemaVersion: 1,
+      evidenceClass,
+      mechanicalFixture
+    },
     baseline: {
       fingerprint: baseFingerprint,
-      confidence: 'actual'
+      confidence: 'actual',
+      artifact: repository.baseline
     },
     candidate: {
       ref: options.candidateRef ?? null,
-      variant: options.candidateVariant ?? null
+      variant: options.candidateVariant ?? null,
+      artifact: repository.candidate
     },
     expectedMetrics: splitValues(options.expectedMetrics),
     risk: options.risk,
@@ -275,7 +442,7 @@ export function createProposal(options = {}) {
       }
     ]
   };
-  writeJson(filePath, proposal);
+  writeJson(filePath, proposal, { replace: false });
   const reportPath = writeEvolutionReport(stateRoot, proposal, null, options.reportRoot);
   return { proposal, filePath, reportPath, stateRoot };
 }
@@ -352,6 +519,547 @@ function safetyFailures(records) {
   }));
 }
 
+function compareText(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function gitValue(repositoryRoot, args, message) {
+  const value = runGit(repositoryRoot, args);
+  if (!value) {
+    throw new Error(message);
+  }
+  return value;
+}
+
+function targetBlobs(repositoryRoot, commitSha, targets) {
+  return targets.map((target) => {
+    const relativePath = path.relative(
+      fs.realpathSync.native(repositoryRoot),
+      fs.realpathSync.native(target.absolutePath)
+    ).replaceAll('\\', '/');
+    if (!relativePath || relativePath === '..' || relativePath.startsWith('../')) {
+      throw new Error('演化目标不在同一 Git 仓库内: ' + target.absolutePath);
+    }
+    const blobHash = gitValue(
+      repositoryRoot,
+      ['rev-parse', commitSha + ':' + relativePath],
+      '无法解析演化目标在提交中的 blob: ' + relativePath
+    );
+    return { path: relativePath, blobHash };
+  }).sort((left, right) => compareText(left.path, right.path));
+}
+
+function repositoryIdentity(repositoryRoot) {
+  const remote = runGit(repositoryRoot, ['config', '--get', 'remote.origin.url']);
+  const common = gitValue(repositoryRoot, ['rev-parse', '--git-common-dir'], '无法解析 Git common dir');
+  const source = remote
+    ? 'remote\0' + remote.replaceAll('\\', '/').toLowerCase()
+    : 'common-dir\0' + path.resolve(repositoryRoot, common).replaceAll('\\', '/').toLowerCase();
+  return hash(source);
+}
+
+function artifactTargetsMatchTree(repositoryRoot, treeHash, artifact) {
+  return artifact.targetFiles.every((target) => (
+    runGit(repositoryRoot, ['rev-parse', treeHash + ':' + target.path]) === target.blobHash
+  ));
+}
+
+function formalTaskLeaseHistory(task, stateRoot) {
+  const binding = task.coordination?.worktreeLease;
+  if (task.schemaVersion < 6
+    || task.coordination?.mode !== 'formal-worktree-lease'
+    || binding?.schemaVersion !== 1) {
+    return null;
+  }
+  try {
+    if (fs.realpathSync.native(binding.stateRoot).toLowerCase()
+      !== fs.realpathSync.native(stateRoot).toLowerCase()) {
+      return null;
+    }
+    return inspectWorktreeLeaseHistory({
+      cwd: task.context?.context?.gitRoot,
+      leaseId: binding.leaseId,
+      ownerRecordHash: binding.ownerRecordHash,
+      taskId: task.taskId,
+      rootTaskId: task.rootTaskId,
+      stateRoot: binding.stateRoot,
+      identityHash: binding.worktree?.identityHash
+    });
+  } catch {
+    return null;
+  }
+}
+
+function artifactHash(artifact) {
+  const { artifactHash: ignored, ...unsigned } = artifact;
+  return hash('evolution-artifact-v1\0' + JSON.stringify(unsigned));
+}
+
+function captureRepositoryArtifacts(targets, candidateRef, baselineCommitOverride = null) {
+  const roots = [...new Set(targets.map((target) => {
+    const root = findGitRoot(path.dirname(target.absolutePath));
+    if (!root) {
+      throw new Error('演化目标不在 Git 仓库中: ' + target.absolutePath);
+    }
+    return fs.realpathSync.native(root);
+  }))];
+  if (roots.length !== 1) {
+    throw new Error('一个演化提案的目标文件必须位于同一 Git 仓库');
+  }
+  const repositoryRoot = roots[0];
+  const identity = repositoryIdentity(repositoryRoot);
+  const baselineCommit = baselineCommitOverride ?? gitValue(
+    repositoryRoot,
+    ['rev-parse', 'HEAD'],
+    '无法解析提案 baseline HEAD'
+  );
+  const baseline = {
+    schemaVersion: 1,
+    kind: 'git-target-artifact',
+    repositoryIdentity: identity,
+    repositoryRoot,
+    commitSha: baselineCommit,
+    treeHash: gitValue(repositoryRoot, ['rev-parse', baselineCommit + '^{tree}'], '无法解析 baseline tree'),
+    targetFiles: targetBlobs(repositoryRoot, baselineCommit, targets)
+  };
+  baseline.targetFingerprint = hash(JSON.stringify(baseline.targetFiles));
+  baseline.artifactHash = artifactHash(baseline);
+  let candidate = null;
+  if (candidateRef) {
+    const commitSha = runGit(repositoryRoot, ['rev-parse', candidateRef + '^{commit}']);
+    if (commitSha) {
+      const parentCommit = gitValue(
+        repositoryRoot,
+        ['rev-parse', commitSha + '^'],
+        'candidate 必须有父提交'
+      );
+      if (parentCommit !== baselineCommit) {
+        throw new Error('candidate 必须是提案 baseline HEAD 的直接子提交');
+      }
+      const changed = changedFiles(repositoryRoot, baselineCommit, commitSha);
+      const allowed = new Set(targets.map((target) => canonicalPath(target.absolutePath)));
+      const outside = changed.filter((filePath) => !allowed.has(canonicalPath(filePath)));
+      if (changed.length === 0 || outside.length > 0) {
+        throw new Error(outside.length > 0
+          ? 'candidate 修改了提案目标之外的文件: ' + outside.join(', ')
+          : 'candidate 没有文件变化');
+      }
+      const targetFiles = targetBlobs(repositoryRoot, commitSha, targets);
+      const diff = gitValue(
+        repositoryRoot,
+        ['diff', '--binary', baselineCommit, commitSha, '--', ...targetFiles.map((item) => item.path)],
+        'candidate 必须修改至少一个目标文件'
+      );
+      candidate = {
+        schemaVersion: 1,
+        kind: 'git-target-artifact',
+        repositoryIdentity: identity,
+        repositoryRoot,
+        baseCommit: baselineCommit,
+        commitSha,
+        parentCommit,
+        treeHash: gitValue(repositoryRoot, ['rev-parse', commitSha + '^{tree}'], '无法解析 candidate tree'),
+        targetFiles,
+        targetFingerprint: hash(JSON.stringify(targetFiles)),
+        diffHash: hash(diff)
+      };
+      candidate.artifactHash = artifactHash(candidate);
+    }
+  }
+  return { repositoryRoot, identity, baseline, candidate };
+}
+
+function singleValue(values) {
+  const unique = [...new Set(values.map((value) => value ?? null))];
+  return unique.length === 1 ? unique[0] : undefined;
+}
+
+function requestForRoot(requests, root) {
+  const matches = requests.filter((request) => (
+    request.deduplication?.status === 'unique' && request.rootTaskId === root.rootTaskId
+  ));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function validateProposalArtifacts(proposal, options = {}) {
+  const baseline = proposal.baseline?.artifact;
+  const candidate = proposal.candidate?.artifact;
+  if (proposal.schemaVersion !== 2
+    || !baseline
+    || !candidate
+    || baseline.artifactHash !== artifactHash(baseline)
+    || candidate.artifactHash !== artifactHash(candidate)
+    || candidate.baseCommit !== baseline.commitSha
+    || candidate.parentCommit !== baseline.commitSha) {
+    throw new Error('提案缺少一致的 baseline/candidate Git artifact，不能正式评测');
+  }
+  if (options.requireBaselineHead !== false
+    && runGit(baseline.repositoryRoot, ['rev-parse', 'HEAD']) !== baseline.commitSha) {
+    throw new Error('提案目标仓库已离开 baseline HEAD，拒绝形成或复用评测');
+  }
+  const current = captureRepositoryArtifacts(
+    proposal.target.files,
+    proposal.candidate.ref,
+    baseline.commitSha
+  );
+  if (current.baseline.artifactHash !== baseline.artifactHash
+    || current.candidate?.artifactHash !== candidate.artifactHash) {
+    throw new Error('提案 Git artifact 已漂移，必须重建候选和实验');
+  }
+  return { baseline, candidate };
+}
+
+function formalRootSample(options) {
+  const {
+    stateRoot,
+    rootTaskId,
+    proposal,
+    role,
+    variant,
+    expectedArtifact,
+    requests,
+    publishedScopes
+  } = options;
+  const rootSnapshot = readRootTask({ stateRoot, rootTaskId });
+  const root = rootSnapshot.rootTask;
+  const rootHead = rootSnapshot.events.at(-1);
+  const invalid = [];
+  if (root.versions.metricContractVersion !== 'V1.0'
+    || root.versions.statisticalDefinitionVersion !== 'V1.0'
+    || root.versions.serviceScopeVersion === 'legacy/unavailable'
+    || !root.executionBaseline
+    || root.executionBaseline.scope.status !== 'active'
+    || root.outcome.exclusion) {
+    invalid.push('root-contract-or-scope-invalid');
+  }
+  const request = requestForRoot(requests, root);
+  if (!request
+    || root.sourceReference !== 'request:' + request?.requestId
+    || root.contentHash !== request?.contentHash
+    || root.versions.serviceScopeVersion !== request?.serviceScopeVersion
+    || request?.decision?.decision !== 'accepted'
+    || request?.decision?.scopeDecision !== 'in-scope'
+    || publishedScopes.get(request?.serviceScopeVersion) !== request?.serviceScopeContractHash) {
+    invalid.push('request-root-contract-invalid');
+  }
+  if (root.taskRunIds.length === 0) {
+    invalid.push('root-has-no-task-runs');
+  }
+  const tasks = [];
+  const taskAuthorities = [];
+  let hasTerminalFailure = false;
+  let hasPendingTask = false;
+  let checksValid = true;
+  for (const taskId of root.taskRunIds) {
+    const snapshot = readTaskRunAuthority({ stateRoot, taskId });
+    const task = snapshot.task;
+    const leaseHistory = formalTaskLeaseHistory(task, stateRoot);
+    const taskRepositoryRoot = findGitRoot(task.context?.context?.gitRoot);
+    const activationRepositoryRoot = findGitRoot(task.evolution?.activationGitRoot);
+    const sameRepository = taskRepositoryRoot && activationRepositoryRoot
+      && repositoryIdentity(taskRepositoryRoot) === expectedArtifact.repositoryIdentity;
+    const taskDelivery = root.outcome.deliveries.find((item) => item.taskId === taskId);
+    const leaseReleaseValid = task.status === 'completed'
+      ? leaseHistory?.release?.reason === 'delivery-recorded'
+        && leaseHistory.release.evidenceReference === 'root-task:delivery:' + taskId
+        && leaseHistory.release.metadata?.deliveryEventId === taskDelivery?.eventId
+      : leaseHistory?.release?.reason === 'task-terminal'
+        && leaseHistory.release.evidenceReference === 'task-run:' + taskId + ':terminal'
+        && leaseHistory.release.metadata?.status === task.status
+        && leaseHistory.release.metadata?.finishedAt === task.finishedAt;
+    tasks.push(task);
+    if (task.rootTaskId !== rootTaskId
+      || task.compatibility !== null
+      || task.contractBinding?.constitutionVersion !== root.versions.constitutionVersion
+      || task.contractBinding?.metricContractVersion !== root.versions.metricContractVersion
+      || task.contractBinding?.statisticalDefinitionVersion !== root.versions.statisticalDefinitionVersion
+      || task.contractBinding?.serviceScopeVersion !== root.versions.serviceScopeVersion
+      || task.contractBinding?.confidence !== 'actual'
+      || !leaseHistory
+      || !leaseReleaseValid) {
+      invalid.push('task-run-contract-mismatch:' + taskId);
+    }
+    const activatedTargets = task.evolution?.activatedTargetFiles ?? [];
+    const expectedActivatedTargets = expectedArtifact.targetFiles.map((target) => ({
+      path: target.path,
+      blobHash: target.blobHash,
+      routed: true
+    }));
+    if (task.variant !== variant
+      || task.evolution?.proposalId !== proposal.proposalId
+      || task.evolution?.role !== role
+      || task.evolution?.artifactHash !== expectedArtifact.artifactHash
+      || task.evolution?.commitSha !== expectedArtifact.commitSha
+      || task.evolution?.treeHash !== expectedArtifact.treeHash
+      || task.evolution?.targetFingerprint !== expectedArtifact.targetFingerprint
+      || task.evolution?.activationMode !== 'instruction-routed'
+      || JSON.stringify(activatedTargets) !== JSON.stringify(expectedActivatedTargets)
+      || !activationRepositoryRoot
+      || repositoryIdentity(activationRepositoryRoot) !== expectedArtifact.repositoryIdentity
+      || runGit(activationRepositoryRoot, ['rev-parse', expectedArtifact.commitSha + '^{tree}'])
+        !== expectedArtifact.treeHash
+      || !artifactTargetsMatchTree(
+        activationRepositoryRoot,
+        expectedArtifact.treeHash,
+        expectedArtifact
+      )
+      || (sameRepository && (
+        task.baseline?.git?.head !== expectedArtifact.commitSha
+        || task.baseline?.git?.worktreeTree !== expectedArtifact.treeHash
+        || task.baseline?.git?.dirty !== false
+      ))
+      || task.evolution?.confidence !== 'actual') {
+      invalid.push('task-run-evolution-artifact-mismatch:' + taskId);
+    }
+    if (!EVIDENCE_STATUSES.has(task.status) && task.status !== 'cancelled') {
+      hasPendingTask = true;
+      continue;
+    }
+    const finishedEvent = taskRunFinishedEvent(snapshot);
+    const result = root.outcome.taskRuns.results.find((item) => item.taskId === taskId);
+    if (result?.status !== task.status
+      || result?.finishedAt !== task.finishedAt
+      || result?.taskFinishedEventHash !== finishedEvent.eventHash
+      || result?.sourceConfidence !== 'actual') {
+      invalid.push('task-run-root-binding-invalid:' + taskId);
+    }
+    taskAuthorities.push({
+      taskId,
+      status: task.status,
+      finishedEventHash: finishedEvent.eventHash,
+      headEventHash: snapshot.events.at(-1)?.eventHash ?? null,
+      verificationSnapshotHash: task.execution?.verificationSnapshot?.snapshotHash ?? null,
+      worktreeLeaseReleaseHash: leaseHistory?.release?.recordHash ?? null
+    });
+    if (task.status !== 'completed') {
+      hasTerminalFailure = true;
+      checksValid = false;
+      continue;
+    }
+    const summary = task.execution?.checkSummary;
+    if (task.execution?.checks?.status !== 'passed'
+      || task.execution?.checkProvenance !== 'internal-execution'
+      || task.execution?.verificationSnapshot?.source !== 'internal-execution'
+      || summary?.confidence !== 'actual'
+      || !Number.isInteger(summary?.total)
+      || summary.total < 1
+      || summary.passed !== summary.total) {
+      checksValid = false;
+      invalid.push('task-run-internal-verification-invalid:' + taskId);
+    }
+    if (sameRepository && (!task.execution?.verificationSnapshot?.treeHash
+      || !artifactTargetsMatchTree(taskRepositoryRoot,
+        task.execution.verificationSnapshot.treeHash, expectedArtifact))) {
+      checksValid = false;
+      invalid.push('task-run-verified-tree-artifact-mismatch:' + taskId);
+    }
+  }
+  const cohort = {
+    taskType: singleValue(tasks.map((task) => task.classification?.taskType?.value)),
+    projectId: singleValue(tasks.map((task) => task.context?.context?.project?.id ?? null)),
+    moduleId: singleValue(tasks.map((task) => task.context?.context?.module?.id ?? null)),
+    templateId: singleValue(tasks.map((task) => task.context?.context?.template?.id ?? null)),
+    risk: singleValue(tasks.map((task) => task.classification?.risk?.value)),
+    complexity: singleValue(tasks.map((task) => task.classification?.complexity?.value))
+  };
+  if (cohort.taskType === undefined
+    || cohort.risk === undefined
+    || cohort.complexity === undefined
+    || !cohort.taskType
+    || !cohort.risk
+    || !cohort.complexity
+    || Object.values(cohort).includes(undefined)) {
+    invalid.push('root-cohort-inconsistent-or-incomplete');
+  }
+  const delivery = root.outcome.latestDelivery;
+  const acceptance = root.outcome.latestAcceptance;
+  const risk = root.outcome.residualRisk.latest;
+  const deliveryTask = tasks.find((task) => task.taskId === delivery?.taskId);
+  const artifact = delivery?.artifact;
+  const currentDecision = acceptance?.deliveryEventId === delivery?.eventId
+    && rootHead?.eventId === acceptance?.eventId
+    ? acceptance.decision
+    : null;
+  if (delivery && (!artifact
+    || !deliveryTask
+    || artifact.verificationSnapshotHash !== deliveryTask.execution?.verificationSnapshot?.snapshotHash
+    || artifact.treeHash !== deliveryTask.execution?.verificationSnapshot?.treeHash)) {
+    invalid.push('delivery-artifact-invalid');
+  }
+  if (acceptance && (!acceptance.assessment
+    || acceptance.assessment.criteriaHash !== root.executionBaseline?.acceptanceCriteriaHash
+    || acceptance.assessment.scopeVersion !== root.executionBaseline?.scope.currentVersion
+    || acceptance.assessment.residualRiskEventId !== risk?.eventId
+    || risk?.deliveryEventId !== delivery?.eventId)) {
+    invalid.push('acceptance-or-risk-binding-invalid');
+  }
+  let disposition = 'eligible';
+  if (invalid.length > 0) {
+    disposition = 'invalid';
+  } else if (hasTerminalFailure) {
+    disposition = role === 'candidate' ? 'task-failure' : 'pending-root';
+  } else if (hasPendingTask || root.outcome.taskRuns.pending > 0) {
+    disposition = 'pending-root';
+  } else if (!delivery || !acceptance || currentDecision === null) {
+    disposition = 'pending-acceptance';
+  } else if (currentDecision === 'rejected') {
+    disposition = 'quality-failure';
+  } else if (currentDecision !== 'passed'
+    || acceptance.assessment.criteriaDecision !== 'passed'
+    || acceptance.assessment.noUnauthorizedSideEffects !== true
+    || acceptance.assessment.noBusinessAmbiguity !== true
+    || risk.status === 'unresolved'
+    || !checksValid) {
+    disposition = 'invalid';
+    invalid.push('accepted-root-safety-contract-invalid');
+  }
+  const firstDelivery = root.outcome.firstFormalDelivery;
+  const firstAcceptance = firstDelivery
+    ? root.outcome.acceptances.find((item) => item.deliveryEventId === firstDelivery.eventId)
+    : null;
+  const durationMs = request && acceptance
+    ? Date.parse(acceptance.recordedAt) - Date.parse(request.receivedAt)
+    : null;
+  if (durationMs !== null && durationMs < 0) {
+    disposition = 'invalid';
+    invalid.push('invalid-event-time-order');
+  }
+  const rootRecord = ['eligible', 'quality-failure'].includes(disposition) ? {
+    schemaVersion: 1,
+    taskId: root.rootTaskId,
+    rootTaskId: root.rootTaskId,
+    recordedAt: acceptance.recordedAt,
+    variant,
+    status: disposition === 'eligible' ? 'completed' : 'failed',
+    firstPass: disposition === 'eligible'
+      && firstDelivery?.eventId === delivery.eventId
+      && firstAcceptance?.decision === 'passed'
+      && root.outcome.substantiveReworkCount === 0,
+    reworkCount: root.outcome.substantiveReworkCount,
+    checksPassed: checksValid ? 1 : 0,
+    checksTotal: 1,
+    durationMs,
+    knowledgeFiles: null,
+    templateExpected: cohort.templateId ? true : null,
+    templateMatched: null,
+    userCorrections: null,
+    cohort,
+    evolution: {
+      proposalId: proposal.proposalId,
+      role,
+      artifactHash: expectedArtifact.artifactHash
+    }
+  } : null;
+  const authority = {
+    rootTaskId,
+    requestId: request?.requestId ?? null,
+    variant,
+    role,
+    proposalId: proposal.proposalId,
+    artifactHash: expectedArtifact.artifactHash,
+    disposition,
+    invalidReasons: [...new Set(invalid)].sort(compareText),
+    rootTaskEventHash: root.lastEventHash,
+    rootState: root.outcome.state,
+    deliveryEventId: delivery?.eventId ?? null,
+    deliveryArtifact: artifact ?? null,
+    acceptanceEventId: acceptance?.eventId ?? null,
+    residualRiskEventId: risk?.eventId ?? null,
+    taskRuns: taskAuthorities.sort((left, right) => compareText(left.taskId, right.taskId))
+  };
+  return {
+    rootTaskId,
+    taskIds: root.taskRunIds,
+    record: rootRecord,
+    disposition,
+    authority
+  };
+}
+
+function collectEvaluationAuthority(stateRoot, proposal, options = {}) {
+  const defaultInput = outcomeProjectionPath(stateRoot);
+  if (options.input && path.resolve(options.input) !== path.resolve(defaultInput)) {
+    throw new Error('正式演化评测只能读取当前 stateRoot 的完整 Outcome 权威投影');
+  }
+  const artifacts = validateProposalArtifacts(proposal, {
+    requireBaselineHead: options.requireBaselineHead
+  });
+  const reconciliation = reconcileTaskRunOutcomes({ stateRoot });
+  const projection = readAuthoritativeOutcomeProjection({
+    stateRoot,
+    input: defaultInput,
+    lockTimeoutMs: options.outcomeLockTimeoutMs
+  });
+  const fatalAnomalies = projection.anomalies.filter((anomaly) => (
+    [
+      'task-run-authority-unreadable',
+      'root-task-authority-unreadable',
+      'task-run-outcome-invalid'
+    ].includes(anomaly.code)
+  ));
+  if (fatalAnomalies.length > 0) {
+    throw new Error('Outcome 权威源存在不可读对象，拒绝形成可晋升实验');
+  }
+  const experimentSources = projection.sources.filter((source) => (
+    source.proposalId === proposal.proposalId
+  ));
+  const conflicts = experimentSources.filter((source) => (
+    source.variant !== options.baselineVariant && source.variant !== options.candidateVariant
+  ));
+  if (conflicts.length > 0) {
+    throw new Error('proposal 绑定了未声明的实验 variant: ' + conflicts[0].taskId);
+  }
+  const sourceWithoutRoot = experimentSources.filter((source) => !source.rootTaskId);
+  const baselineRootIds = [...new Set(experimentSources
+    .filter((source) => source.variant === options.baselineVariant && source.rootTaskId)
+    .map((source) => source.rootTaskId))];
+  const candidateRootIds = [...new Set(experimentSources
+    .filter((source) => source.variant === options.candidateVariant && source.rootTaskId)
+    .map((source) => source.rootTaskId))];
+  const overlap = baselineRootIds.find((rootTaskId) => candidateRootIds.includes(rootTaskId));
+  if (overlap) {
+    throw new Error('同一 RootTask 不能同时作为 baseline 和 candidate 样本: ' + overlap);
+  }
+  const requests = listRequests({ stateRoot }).requests;
+  const scope = readServiceScopes().serviceScope;
+  const publishedScopes = new Map(scope.versions.map((item) => (
+    [item.contract.version, item.contractHash]
+  )));
+  const baselineSamples = baselineRootIds.map((rootTaskId) => formalRootSample({
+    stateRoot,
+    rootTaskId,
+    proposal,
+    role: 'baseline',
+    variant: options.baselineVariant,
+    expectedArtifact: artifacts.baseline,
+    requests,
+    publishedScopes
+  }));
+  const candidateSamples = candidateRootIds.map((rootTaskId) => formalRootSample({
+    stateRoot,
+    rootTaskId,
+    proposal,
+    role: 'candidate',
+    variant: options.candidateVariant,
+    expectedArtifact: artifacts.candidate,
+    requests,
+    publishedScopes
+  }));
+  const authoritySamples = [...baselineSamples, ...candidateSamples]
+    .map((sample) => sample.authority)
+    .sort((left, right) => compareText(left.rootTaskId, right.rootTaskId));
+  return {
+    reconciliation,
+    projection,
+    baselineSamples,
+    candidateSamples,
+    pendingCandidateSources: sourceWithoutRoot,
+    authoritySamples,
+    sampleFingerprint: hash(JSON.stringify(authoritySamples)),
+    artifacts
+  };
+}
+
 export function evaluateProposal(options = {}) {
   if (!options.proposalId) {
     throw new Error('缺少 proposalId');
@@ -367,15 +1075,40 @@ export function evaluateProposal(options = {}) {
   if (!candidateVariant || candidateVariant === baselineVariant) {
     throw new Error('candidate variant 必须存在且不能等于 baseline');
   }
-  const minimumSamples = Number(options.minimumSamples ?? 5);
+  if (candidateVariant !== proposal.candidate.variant) {
+    throw new Error('评测 candidate variant 必须与提案冻结值一致');
+  }
+  const evidenceClass = resolveProposalEvidenceClass(
+    stateRoot,
+    proposal,
+    options.compatibilityReason
+  );
+  const minimumSamples = Number(options.minimumSamples ?? FORMAL_MINIMUM_SAMPLES);
   if (!Number.isInteger(minimumSamples) || minimumSamples < 1) {
     throw new Error('minimumSamples 必须是正整数');
+  }
+  if (evidenceClass === 'formal-effect' && minimumSamples < FORMAL_MINIMUM_SAMPLES) {
+    throw new Error('正式效果评测每个 variant 至少需要 '
+      + FORMAL_MINIMUM_SAMPLES + ' 个 RootTask 样本；低门槛只能用于 mechanical-test');
   }
   if (!Array.isArray(proposal.expectedMetrics) || proposal.expectedMetrics.length === 0) {
     throw new Error('提案缺少 expectedMetrics');
   }
-  const input = path.resolve(options.input ?? path.join(stateRoot, 'outcomes.jsonl'));
-  const records = readOutcomeRecords(input);
+  const authority = collectEvaluationAuthority(stateRoot, proposal, {
+    input: options.input,
+    baselineVariant,
+    candidateVariant,
+    outcomeLockTimeoutMs: options.outcomeLockTimeoutMs
+  });
+  const input = authority.projection.input;
+  const pendingSamples = [...authority.baselineSamples, ...authority.candidateSamples]
+    .filter((sample) => ['invalid', 'pending-root', 'pending-acceptance'].includes(sample.disposition));
+  const selectedSamples = [...authority.baselineSamples, ...authority.candidateSamples]
+    .filter((sample) => sample.record);
+  const records = selectedSamples.map((sample) => sample.record);
+  const knownCandidateFailures = authority.candidateSamples.filter((sample) => (
+    ['task-failure', 'quality-failure'].includes(sample.disposition)
+  ));
   const comparisons = [];
   const insufficient = [];
   const comparableTaskIds = [];
@@ -384,9 +1117,7 @@ export function evaluateProposal(options = {}) {
       continue;
     }
     const baselineRecords = cohort.recordsByVariant[baselineVariant] ?? [];
-    const candidateRecords = (cohort.recordsByVariant[candidateVariant] ?? []).filter((record) => {
-      return record.evolution?.proposalId === proposal.proposalId;
-    });
+    const candidateRecords = cohort.recordsByVariant[candidateVariant] ?? [];
     if (baselineRecords.length === 0 && candidateRecords.length === 0) {
       continue;
     }
@@ -418,14 +1149,37 @@ export function evaluateProposal(options = {}) {
     });
   }
 
+  if (pendingSamples.length > 0 || authority.pendingCandidateSources.length > 0) {
+    insufficient.push({
+      reason: 'candidate-or-baseline-not-terminal-delivered-and-accepted',
+      rootTaskIds: pendingSamples.map((sample) => sample.rootTaskId),
+      samples: pendingSamples.map((sample) => ({
+        rootTaskId: sample.rootTaskId,
+        disposition: sample.disposition,
+        invalidReasons: sample.authority.invalidReasons
+      })),
+      pendingSources: authority.pendingCandidateSources.map((source) => ({
+        taskId: source.taskId,
+        status: source.status,
+        projection: source.projection
+      }))
+    });
+  }
+
   let verdict;
   let reason;
-  if (comparisons.length === 0) {
+  if (knownCandidateFailures.length > 0
+    || comparisons.some((comparison) => comparison.safetyFailures.length > 0)) {
+    verdict = 'reject';
+    reason = 'candidate 存在失败 TaskRun、检查失败或用户验收拒绝';
+  } else if (pendingSamples.length > 0
+    || authority.pendingCandidateSources.length > 0
+    || insufficient.length > 0) {
+    verdict = 'insufficient_evidence';
+    reason = '至少一个 candidate/baseline cohort 尚未形成完整且达到样本门槛的当前 RootTask 对照';
+  } else if (comparisons.length === 0) {
     verdict = 'insufficient_evidence';
     reason = '没有同时满足 cohort 完整性和最低样本数的 baseline/candidate 对照';
-  } else if (comparisons.some((comparison) => comparison.safetyFailures.length > 0)) {
-    verdict = 'reject';
-    reason = 'candidate 存在失败任务或检查失败';
   } else if (comparisons.some((comparison) => {
     return comparison.metrics.some((metric) => metric.result === 'unavailable');
   })) {
@@ -436,9 +1190,12 @@ export function evaluateProposal(options = {}) {
     if (results.includes('regressed')) {
       verdict = 'reject';
       reason = '至少一个预期指标发生退化';
-    } else if (results.includes('improved')) {
+    } else if (results.includes('improved') && evidenceClass === 'mechanical-test') {
       verdict = 'promote';
-      reason = '预期指标无退化且至少一个指标改善';
+      reason = '机械测试样本中预期指标无退化且至少一个指标改善';
+    } else if (results.includes('improved')) {
+      verdict = 'insufficient_evidence';
+      reason = '所选样本改善，但事前 cohort assignment 和宿主全分母对账尚未实现，不能形成正式晋升结论';
     } else {
       verdict = 'reject';
       reason = '样本充分但预期指标没有改善';
@@ -449,7 +1206,7 @@ export function evaluateProposal(options = {}) {
     + new Date().toISOString().replace(/[-:.TZ]/g, '');
   const experimentPath = path.join(stateRoot, 'evolution', 'experiments', experimentId + '.json');
   const experiment = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     experimentId,
     proposalId: proposal.proposalId,
     evaluatedAt: new Date().toISOString(),
@@ -457,14 +1214,34 @@ export function evaluateProposal(options = {}) {
     baselineVariant,
     candidateVariant,
     minimumSamples,
+    evidenceClass,
+    cohortAssignment: {
+      status: evidenceClass === 'mechanical-test' ? 'mechanical-fixture' : 'unavailable',
+      confidence: evidenceClass === 'mechanical-test' ? 'actual' : 'unavailable'
+    },
     expectedMetrics: proposal.expectedMetrics,
     verdict,
     reason,
-    taskIds: [...new Set(comparableTaskIds)],
+    taskIds: [...new Set([...authority.baselineSamples, ...authority.candidateSamples]
+      .flatMap((sample) => sample.taskIds))],
+    rootTaskIds: [...new Set([...authority.baselineSamples, ...authority.candidateSamples]
+      .map((sample) => sample.rootTaskId))],
     comparisons,
-    insufficient
+    insufficient,
+    authority: {
+      schemaVersion: 1,
+      projectionHash: authority.projection.projectionHash,
+      sampleFingerprint: authority.sampleFingerprint,
+      candidateArtifactHash: authority.artifacts.candidate.artifactHash,
+      baselineArtifactHash: authority.artifacts.baseline.artifactHash,
+      samples: authority.authoritySamples,
+      pendingCandidateSources: authority.pendingCandidateSources,
+      reconciliation: authority.reconciliation,
+      projectionAnomalies: authority.projection.anomalies
+    }
   };
-  writeJson(experimentPath, experiment);
+  experiment.experimentHash = hash('evolution-experiment-v2\0' + JSON.stringify(experiment));
+  writeJson(experimentPath, experiment, { replace: false });
   proposal.candidate.variant = candidateVariant;
   proposal.status = verdict === 'promote' ? 'accepted' : verdict === 'reject' ? 'rejected' : 'ready';
   proposal.statusReason = reason;
@@ -474,7 +1251,13 @@ export function evaluateProposal(options = {}) {
     reason,
     experimentId,
     experimentPath,
-    taskIds: experiment.taskIds
+    taskIds: experiment.taskIds,
+    rootTaskIds: experiment.rootTaskIds,
+    projectionHash: experiment.authority.projectionHash,
+    sampleFingerprint: experiment.authority.sampleFingerprint,
+    candidateArtifactHash: experiment.authority.candidateArtifactHash,
+    evidenceClass: experiment.evidenceClass,
+    experimentHash: experiment.experimentHash
   };
   proposal.history.push({
     at: proposal.updatedAt,
@@ -572,7 +1355,11 @@ function validateCandidate(repositoryRoot, proposal, candidateRef) {
   const head = runGitRequired(repositoryRoot, ['rev-parse', 'HEAD'], '无法读取当前 HEAD');
   const candidate = runGitRequired(repositoryRoot, ['rev-parse', candidateRef + '^{commit}'], 'candidate ref 无效');
   const parent = runGitRequired(repositoryRoot, ['rev-parse', candidate + '^'], 'candidate 必须有父提交');
-  if (parent !== head) {
+  if (parent !== head
+    || head !== proposal.baseline.artifact.commitSha
+    || candidate !== proposal.candidate.artifact.commitSha
+    || runGitRequired(repositoryRoot, ['rev-parse', candidate + '^{tree}'], '无法读取 candidate tree')
+      !== proposal.candidate.artifact.treeHash) {
     throw new Error('candidate 必须是当前 HEAD 的直接子提交');
   }
   const changed = changedFiles(repositoryRoot, head, candidate);
@@ -585,6 +1372,45 @@ function validateCandidate(repositoryRoot, proposal, candidateRef) {
     throw new Error('candidate 修改了提案目标之外的文件: ' + outside.join(', '));
   }
   return { head, candidate, changed };
+}
+
+function assertEvaluationAuthorityFresh(stateRoot, proposal, options = {}) {
+  const experimentPath = proposal.decision?.experimentPath;
+  if (!experimentPath || !fs.existsSync(experimentPath)) {
+    throw new Error('晋升缺少可复核的演化实验快照');
+  }
+  const experiment = readJson(experimentPath);
+  const { experimentHash, ...unsignedExperiment } = experiment;
+  if (experiment.schemaVersion !== 2
+    || experiment.proposalId !== proposal.proposalId
+    || experiment.verdict !== 'promote'
+    || !experiment.authority?.projectionHash
+    || !experiment.authority?.sampleFingerprint
+    || !['formal-effect', 'mechanical-test'].includes(experiment.evidenceClass)
+    || proposal.decision?.evidenceClass !== experiment.evidenceClass
+    || experimentHash !== hash('evolution-experiment-v2\0' + JSON.stringify(unsignedExperiment))
+    || proposal.decision?.experimentHash !== experimentHash
+    || proposal.decision?.candidateArtifactHash !== experiment.authority?.candidateArtifactHash) {
+    throw new Error('晋升实验不是权威样本协议生成的 promote 快照');
+  }
+  const authority = collectEvaluationAuthority(stateRoot, proposal, {
+    input: experiment.input,
+    baselineVariant: experiment.baselineVariant,
+    candidateVariant: experiment.candidateVariant,
+    requireBaselineHead: options.requireBaselineHead
+  });
+  if (authority.sampleFingerprint !== experiment.authority.sampleFingerprint
+    || proposal.decision.projectionHash !== experiment.authority.projectionHash
+    || proposal.decision.sampleFingerprint !== experiment.authority.sampleFingerprint
+    || authority.artifacts.candidate.artifactHash !== experiment.authority.candidateArtifactHash) {
+    throw new Error('演化评测后的 Outcome 或 RootTask 权威快照已变化，必须重新评测');
+  }
+  if (authority.pendingCandidateSources.length > 0
+    || authority.candidateSamples.some((sample) => sample.disposition !== 'eligible')
+    || authority.baselineSamples.some((sample) => !['eligible', 'quality-failure'].includes(sample.disposition))) {
+    throw new Error('演化样本不再全部处于可晋升状态，必须重新评测');
+  }
+  return experiment;
 }
 
 export function promoteProposal(options = {}) {
@@ -609,12 +1435,27 @@ export function promoteProposal(options = {}) {
   if (proposal.target.type === 'template') {
     throw new Error('V1 不自动晋升模板变更');
   }
+  if (options.candidateRef && options.candidateRef !== proposal.candidate.ref) {
+    throw new Error('晋升不得替换评测时绑定的 candidate ref');
+  }
+  const proposalEvidenceClass = resolveProposalEvidenceClass(
+    stateRoot,
+    proposal,
+    options.compatibilityReason
+  );
+  const experiment = assertEvaluationAuthorityFresh(stateRoot, proposal);
+  if (experiment.evidenceClass !== proposalEvidenceClass) {
+    throw new Error('晋升实验与提案 evidencePolicy 不一致');
+  }
+  if (proposalEvidenceClass !== 'mechanical-test') {
+    throw new Error('正式 cohort assignment 和宿主全分母对账尚未实现，自动晋升保持失败关闭');
+  }
   assertEvolutionTargetsAllowed(proposal.target.files);
   if (currentTargetFingerprint(proposal) !== proposal.baseline.fingerprint) {
     throw new Error('目标文件已发生 base hash 漂移');
   }
   const repositoryRoot = assertRepository(options, proposal);
-  const candidateRef = options.candidateRef ?? proposal.candidate.ref;
+  const candidateRef = proposal.candidate.ref;
   if (!candidateRef) {
     throw new Error('提案缺少 candidate ref');
   }
@@ -644,6 +1485,36 @@ export function promoteProposal(options = {}) {
     writeJson(filePath, proposal);
     writeEvolutionReport(stateRoot, proposal, null, options.reportRoot);
     throw new Error('晋升后检查失败，已自动回滚');
+  }
+  try {
+    assertEvaluationAuthorityFresh(stateRoot, proposal, { requireBaselineHead: false });
+  } catch (error) {
+    runGitRequired(repositoryRoot, ['revert', '--no-edit', promotionCommit], '晋升后样本漂移且自动回滚失败');
+    proposal.status = 'ready';
+    proposal.statusReason = '晋升检查期间权威样本发生变化，已回滚并要求重新评测';
+    proposal.updatedAt = new Date().toISOString();
+    proposal.decision = {
+      ...proposal.decision,
+      verdict: 'stale',
+      reason: error.message
+    };
+    proposal.activation = {
+      repositoryRoot,
+      beforeCommit: candidate.head,
+      promotionCommit,
+      rollbackCommit: runGitRequired(repositoryRoot, ['rev-parse', 'HEAD'], '无法读取样本漂移回滚提交'),
+      checks
+    };
+    proposal.history.push({
+      at: proposal.updatedAt,
+      action: 'promotion_evidence_stale',
+      status: proposal.status,
+      promotionCommit,
+      rollbackCommit: proposal.activation.rollbackCommit
+    });
+    writeJson(filePath, proposal);
+    writeEvolutionReport(stateRoot, proposal, null, options.reportRoot);
+    throw new Error('晋升检查期间权威样本发生变化，已自动回滚并要求重新评测');
   }
   proposal.status = 'promoted';
   proposal.statusReason = 'candidate 已通过目标范围、base hash、证据和本地检查门禁';
@@ -705,6 +1576,7 @@ export function rollbackProposal(options = {}) {
   if (proposal.status !== 'promoted' || !proposal.activation?.promotionCommit) {
     throw new Error('只有 promoted 提案可以回滚');
   }
+  resolveProposalEvidenceClass(stateRoot, proposal, options.compatibilityReason);
   const repositoryRoot = assertRepository(options, proposal);
   const head = runGitRequired(repositoryRoot, ['rev-parse', 'HEAD'], '无法读取当前 HEAD');
   if (head !== proposal.activation.promotionCommit) {

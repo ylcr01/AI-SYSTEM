@@ -176,6 +176,35 @@
       ]
     },
     {
+      "name": "outcome-evolution-tests",
+      "command": "node",
+      "args": [
+        "--test",
+        "60-测试/outcome-projection.test.mjs",
+        "60-测试/evolution-authority.test.mjs",
+        "60-测试/cli.test.mjs"
+      ],
+      "profiles": [
+        "standard"
+      ],
+      "sideEffect": "none",
+      "required": false,
+      "impacts": [
+        "40-脚本/lib/outcome-projection-lock.mjs",
+        "40-脚本/lib/outcome.mjs",
+        "40-脚本/lib/root-task.mjs",
+        "40-脚本/lib/task-run-store.mjs",
+        "40-脚本/lib/task-run.mjs",
+        "40-脚本/lib/evaluation.mjs",
+        "40-脚本/lib/evolution.mjs",
+        "40-脚本/record-outcome.mjs",
+        "40-脚本/manage-evolution.mjs",
+        "60-测试/outcome-projection.test.mjs",
+        "60-测试/evolution-authority.test.mjs",
+        "60-测试/cli.test.mjs"
+      ]
+    },
+    {
       "name": "system-full-tests",
       "command": "node",
       "args": [

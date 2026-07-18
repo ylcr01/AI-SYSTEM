@@ -45,7 +45,10 @@ propose 可选参数:
   --expected-metrics <metric-1,metric-2>
   --candidate-ref <git-ref-or-patch>
   --candidate-variant <variant>
-  --evaluation-plan <text>`);
+  --evaluation-plan <text>
+
+机械回归专用：propose/evaluate/promote/rollback 必须同时显式传 --compatibility-reason test，
+且 stateRoot 与 repository 必须位于同一系统临时 disposable fixture；该证据不会被当作正式效果 cohort。`);
 }
 
 try {
@@ -67,6 +70,7 @@ try {
       risk: required('risk'),
       evaluationPlan: optionalString('evaluation-plan'),
       rollbackPlan: required('rollback-plan'),
+      compatibilityReason: optionalString('compatibility-reason'),
       reportRoot: optionalString('report-root')
     });
   } else if (command === 'list') {
@@ -79,6 +83,7 @@ try {
       baselineVariant: optionalString('baseline-variant') ?? 'baseline',
       candidateVariant: required('candidate-variant'),
       minimumSamples: optionalString('min-samples'),
+      compatibilityReason: optionalString('compatibility-reason'),
       experimentId: optionalString('experiment-id'),
       reportRoot: optionalString('report-root')
     });
@@ -90,6 +95,7 @@ try {
       repositoryRoot: optionalString('repository-root'),
       confirmRepository: Boolean(args['confirm-repository']),
       confirm: Boolean(args.confirm),
+      compatibilityReason: optionalString('compatibility-reason'),
       checkTimeout: optionalString('check-timeout'),
       reportRoot: optionalString('report-root')
     });
@@ -107,6 +113,7 @@ try {
       repositoryRoot: optionalString('repository-root'),
       confirmRepository: Boolean(args['confirm-repository']),
       confirm: Boolean(args.confirm),
+      compatibilityReason: optionalString('compatibility-reason'),
       reason: optionalString('reason'),
       checkTimeout: optionalString('check-timeout'),
       reportRoot: optionalString('report-root')

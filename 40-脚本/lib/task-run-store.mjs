@@ -182,6 +182,7 @@ function readEvents(stateRoot, taskId) {
   const files = entries.map((entry) => entry.name).sort();
   let previousEventHash = null;
   let task = null;
+  const eventIds = new Set();
   return files.map((fileName, index) => {
     if (fileName !== String(index + 1).padStart(6, '0') + '.json') {
       throw new Error('TaskRun 事件序号不连续');
@@ -192,12 +193,16 @@ function readEvents(stateRoot, taskId) {
       || event.taskId !== taskId
       || event.sequence !== index + 1
       || !EVENT_TYPES.has(event.eventType)
+      || typeof event.eventId !== 'string'
+      || event.eventId.trim() === ''
+      || eventIds.has(event.eventId)
       || !Number.isFinite(Date.parse(event.occurredAt))
       || event.previousEventHash !== previousEventHash
       || !/^[a-f0-9]{64}$/.test(storedHash ?? '')
       || eventHash(unsignedEvent) !== storedHash) {
       throw new Error('TaskRun 事件链校验失败: ' + fileName);
     }
+    eventIds.add(event.eventId);
     const previousTask = task;
     if (index === 0) {
       if (!INITIAL_EVENT_TYPES.has(event.eventType) || !event.data?.task) {
@@ -323,6 +328,71 @@ export function readTaskRun(options = {}) {
     }
     return publicTaskRunSnapshot(current);
   });
+}
+
+export function listTaskRunAuthorityIds(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const root = path.join(stateRoot, 'task-run-events');
+  if (!fs.existsSync(root)) {
+    return [];
+  }
+  const entries = fs.readdirSync(root, { withFileTypes: true });
+  const invalid = entries.filter((entry) => (
+    entry.name !== '.pending'
+    && (!entry.isDirectory() || !TASK_ID_PATTERN.test(entry.name))
+  ));
+  if (invalid.length > 0) {
+    throw new Error('TaskRun 权威事件根目录包含无法识别的条目: '
+      + invalid.map((entry) => entry.name).join(', '));
+  }
+  const pending = entries.find((entry) => entry.name === '.pending');
+  if (pending && !pending.isDirectory()) {
+    throw new Error('TaskRun pending 路径不是目录');
+  }
+  return entries
+    .filter((entry) => entry.isDirectory() && TASK_ID_PATTERN.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+export function readTaskRunAuthority(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const taskId = assertTaskId(options.taskId);
+  const snapshot = readTaskRunSnapshot(stateRoot, taskId);
+  return {
+    ...publicTaskRunSnapshot(snapshot),
+    viewRepairNeeded: snapshot.repairNeeded
+  };
+}
+
+export function taskRunFinishedAuthority(snapshot) {
+  const taskId = assertTaskId(snapshot?.task?.taskId);
+  if (snapshot.legacy || !Array.isArray(snapshot.events) || snapshot.events.length === 0) {
+    throw new Error('TaskRun 缺少可验证的 task.finished 权威事件: ' + taskId);
+  }
+  const finished = snapshot.events.filter((event) => event.eventType === 'task.finished');
+  if (finished.length !== 1 || finished[0].schemaVersion !== 2) {
+    throw new Error('TaskRun task.finished 权威事件数量必须为 1: ' + taskId);
+  }
+  const event = finished[0];
+  let task = null;
+  for (const current of snapshot.events) {
+    task = current.data.task ?? { ...task, ...current.data.patch };
+    if (current.eventHash === event.eventHash) {
+      break;
+    }
+  }
+  if (!TERMINAL_STATUSES.has(task?.status)
+    || !task.finishedAt
+    || task.status !== snapshot.task.status
+    || task.finishedAt !== snapshot.task.finishedAt) {
+    throw new Error('TaskRun task.finished 事件与当前权威终态不一致: ' + taskId);
+  }
+  return { event, task };
+}
+
+export function taskRunFinishedEvent(snapshot) {
+  return taskRunFinishedAuthority(snapshot).event;
 }
 
 function appendTaskRunEventLocked(options, stateRoot, taskId) {

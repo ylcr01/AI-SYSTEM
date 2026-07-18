@@ -8,15 +8,15 @@
 
 | 类型 | 本轮事实 |
 | --- | --- |
-| 已提交 Git 基线 | `97589305ae2201b9a31c593259ca6ce46d7b3b20` 已保护 TaskRun、RootTask 和正式工作树 owner；Request 基线仍以整份 JSON 读改写，去重和决策没有跨进程锁。 |
-| 当前未提交工作树候选 | 本文所在候选增加 Request intake 全局代际锁、不可变 Request 事件、可重建兼容 view、旧记录迁移和 Request→RootTask 主动事务恢复。最终身份以包含本文的本地提交为准。 |
-| 文档宣称 | 本文描述候选协议、边界和运维要求；不能替代代码、运行状态或可复现测试。 |
+| 已提交 Git 基线 | `ee6af0fb6452cdf67f3d3dab99c466d4372c8a1e` 已包含本文的 Request intake 全局代际锁、不可变事件、兼容 view、旧记录迁移和 Request→RootTask 主动恢复。 |
+| 当前未提交工作树候选 | 后续候选不改变 Request 协议；它增加 TaskRun→RootTask 精确终态绑定和 Outcome 权威投影，详见 [19-Outcome投影与演化样本完整性.md](19-Outcome投影与演化样本完整性.md)。 |
+| 文档宣称 | 本文描述已提交 Request 协议及未提交 Outcome 扩展的边界和运维要求；不能替代代码、运行状态或可复现测试。 |
 | 可复现运行结果 | 最新 `request-intake.test.mjs` 21/21，通过四类共享代际锁联合回归 59/59。迭代中先后发现不完整 Request/事务/Root 发布边界、Root 发布后瞬时读取、Windows 锁退役 `EPERM`、duplicate 复用 Root、committed 清理 active 和同字段 Root ABA 竞态并修复；失败与环境误报见第 7 节。它们都是临时目录机械/故障注入证据，不是真实 V1 cohort。 |
 | 长期目标 | 宿主完整捕获 Request，并使 Request、RootTask、TaskRun、Outcome、交付、验收和外部副作用形成可对账闭环，以真实 cohort 证明净收益。当前尚未达到。 |
 
-## 2. 已提交基线问题
+## 2. 已提交 Request 协议修复的历史基线问题
 
-基线 `request-intake.mjs` 先扫描全部 view 判断 exact duplicate，再创建 RootTask，最后整份写入 `request-intake/<requestId>.json`。决策同样读取整份 JSON、在内存追加第二个事件后用普通覆盖写回。
+本轮收敛起点的 `request-intake.mjs` 先扫描全部 view 判断 exact duplicate，再创建 RootTask，最后整份写入 `request-intake/<requestId>.json`。决策同样读取整份 JSON、在内存追加第二个事件后用普通覆盖写回。
 
 这会产生三个可复现问题：
 
@@ -24,7 +24,7 @@
 - 两个冲突决策都可能返回成功，后写整份 JSON 覆盖先写决策；
 - 进程在 RootTask 创建后、Request view 写入前退出，会留下无法从 Request 侧发现的孤立 RootTask。同步 `catch` 回滚不能覆盖进程直接退出。
 
-机制存在并不等于这些结果已改善。候选只关闭被测试的单机状态一致性问题；模型表现、用户验收和长期收益仍需真实样本。
+机制存在并不等于效果已改善。`ee6af0f` 已提交协议关闭了被测试的单机状态一致性问题；模型表现、用户验收和长期收益仍需真实样本。
 
 ## 3. 文件布局与权威性
 
@@ -173,9 +173,9 @@ Request 的 21 项覆盖：
 - 没有后台扫描；如果崩溃后不再发生 Request 变更，active 会保留到人工或后续调用触发；
 - 任一损坏、未知或绑定冲突的 active 当前会让全局 recover-all 失败关闭，从而阻塞该 `stateRoot` 的全部 Request 变更；在 doctor/quarantine 实现前这是 cohort 级可用性风险；
 - 没有多机 fencing、网络文件系统协议、介质损坏恢复或断电 `fsync` 持久性证明；
-- Request→RootTask 是恢复协议，不是原子事务，也不覆盖 TaskRun↔RootTask、共享 Outcome 或外部副作用；
+- Request→RootTask 是恢复协议，不是原子事务；后续候选为 TaskRun→RootTask→Outcome 增加精确绑定和 reconciliation，但仍不覆盖一致高水位、Git/Proposal 事务或外部副作用；
 - metrics 扫描仍缺坏对象隔离和一致高水位，状态备份、doctor 和全链路恢复演练尚未完成；
-- 共享 `outcomes.jsonl` 和演化 evaluator 仍需改为权威事件的可对账投影，并拒绝重复或不存在的样本；
+- Outcome 权威投影和 RootTask 级演化已有未提交候选与机械证据；迁移前旧 Outcome 96 条、无 manifest、候选 records=0，正式效果仍未证明；
 - 当前只有机械测试，没有足够真实 V1 baseline/candidate、缺陷逃逸、治理耗时或净收益数据。
 
-因此本轮可以表述为“Request 本机并发与创建恢复机制已有候选和机械证据”，不能表述为“请求总体已完整捕获”“跨对象原子事务已实现”“系统已稳定生产运行”或“自我升级已有效”。
+因此当前可以表述为“Request 本机并发与创建恢复机制已进入提交基线并有机械证据”，不能表述为“请求总体已完整捕获”“跨对象原子事务已实现”“系统已稳定生产运行”或“自我升级已有效”。

@@ -5,7 +5,13 @@ import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SYSTEM_ROOT } from '../40-脚本/lib/registry.mjs';
+import {
+  createRootTask,
+  linkTaskRun,
+  recordTaskRunOutcome
+} from '../40-脚本/lib/root-task.mjs';
 import { checkSummary, checksForStorage } from '../40-脚本/lib/task-run.mjs';
+import { appendTaskRunEvent } from '../40-脚本/lib/task-run-store.mjs';
 
 function run(script, args = []) {
   return spawnSync(process.execPath, [path.join(SYSTEM_ROOT, '40-脚本', script), ...args], {
@@ -45,6 +51,43 @@ function recordProceedGate(stateRoot, taskId) {
     '--gate-file', gateFile
   ]);
   assert.equal(result.status, 0, result.stderr);
+}
+
+function createEvolutionEvidence(stateRoot, taskId, status = 'completed') {
+  const rootTaskId = 'root-' + taskId;
+  const root = createRootTask({ stateRoot, rootTaskId, summary: '演化测试证据' }).rootTask;
+  const running = {
+    schemaVersion: 5,
+    taskId,
+    rootTaskId,
+    contractBinding: { ...root.versions, confidence: 'actual' },
+    compatibility: { mode: 'legacy', reason: 'test', metricExcluded: true },
+    status: 'running',
+    variant: 'baseline',
+    startedAt: '2026-07-14T00:00:00.000Z',
+    finishedAt: null,
+    classification: {
+      taskType: { value: 'system', confidence: 'reported' },
+      risk: { value: 'low', confidence: 'reported' },
+      complexity: { value: 'small', confidence: 'reported' }
+    },
+    context: { context: {} },
+    execution: { checkSummary: { passed: null, total: null, confidence: 'unavailable' } },
+    outcome: {},
+    knowledge: { decision: 'none', evidence: [] },
+    observability: {},
+    evidence: [],
+    evolution: { proposalId: null, role: null, artifactHash: null }
+  };
+  const created = appendTaskRunEvent({ stateRoot, eventType: 'task.created', task: running });
+  linkTaskRun({ stateRoot, rootTaskId, taskId });
+  appendTaskRunEvent({
+    stateRoot,
+    eventType: 'task.finished',
+    expectedPreviousEventHash: created.event.eventHash,
+    task: { ...running, status, finishedAt: '2026-07-14T00:00:01.000Z' }
+  });
+  recordTaskRunOutcome({ stateRoot, rootTaskId, taskId });
 }
 
 test('registry CLI probes external templates', () => {
@@ -401,8 +444,10 @@ test('registry manager exposes project onboarding help', () => {
 
 test('task outcomes can be recorded and evaluated by variant', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-outcomes-'));
-  const output = path.join(temporaryRoot, 'outcomes.jsonl');
+  const output = path.join(temporaryRoot, 'legacy-outcomes.jsonl');
   const first = run('record-outcome.mjs', [
+    '--compatibility-reason',
+    'test',
     '--output',
     output,
     '--task-id',
@@ -435,6 +480,20 @@ test('task outcomes can be recorded and evaluated by variant', () => {
   assert.equal(evaluation.variants['candidate-a'].verificationPassRate, 1);
   assert.equal(evaluation.knowledge.decisions.pending, 1);
   assert.equal(evaluation.knowledge.pending[0].taskId, 'task-1');
+});
+
+test('legacy outcome writer cannot overwrite the formal authority projection', () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-outcomes-'));
+  const result = run('record-outcome.mjs', [
+    '--compatibility-reason', 'test',
+    '--output', path.join(temporaryRoot, 'outcomes.jsonl'),
+    '--task-id', 'task-legacy-writer',
+    '--status', 'completed',
+    '--knowledge-decision', 'none'
+  ]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /TaskRun 权威事件投影/);
+  assert.equal(fs.existsSync(path.join(temporaryRoot, 'outcomes.jsonl')), false);
 });
 
 test('task lifecycle preserves unavailable metrics and finishes idempotently', () => {
@@ -860,8 +919,10 @@ test('task lifecycle preserves non-ASCII porcelain paths without quoted escapes'
 
 test('recorded unavailable metrics do not become false zeroes', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-outcomes-'));
-  const output = path.join(temporaryRoot, 'outcomes.jsonl');
+  const output = path.join(temporaryRoot, 'legacy-outcomes.jsonl');
   const record = run('record-outcome.mjs', [
+    '--compatibility-reason',
+    'test',
     '--output',
     output,
     '--task-id',
@@ -889,22 +950,7 @@ test('recorded unavailable metrics do not become false zeroes', () => {
 
 test('evolution proposal links real task evidence and captures base hashes', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-evolution-'));
-  const taskRoot = path.join(temporaryRoot, 'task-runs');
-  fs.mkdirSync(taskRoot, { recursive: true });
-  fs.writeFileSync(path.join(taskRoot, 'task-evidence.json'), JSON.stringify({
-    schemaVersion: 2,
-    taskId: 'task-evidence',
-    status: 'completed',
-    variant: 'baseline',
-    finishedAt: '2026-07-14T00:00:00.000Z',
-    classification: {
-      taskType: { value: 'system', confidence: 'reported' },
-      risk: { value: 'low', confidence: 'reported' },
-      complexity: { value: 'small', confidence: 'reported' }
-    },
-    context: { context: {} },
-    execution: { checkSummary: { passed: 1, total: 1, confidence: 'actual' } }
-  }, null, 2));
+  createEvolutionEvidence(temporaryRoot, 'task-evidence');
 
   const result = run('manage-evolution.mjs', [
     'propose',
@@ -926,6 +972,8 @@ test('evolution proposal links real task evidence and captures base hashes', () 
     '统一 taskId 可以减少结果错配',
     '--evidence-task-ids',
     'task-evidence',
+    '--candidate-variant',
+    'candidate-a',
     '--expected-metrics',
     'firstPassRate,userCorrections',
     '--risk',
@@ -967,16 +1015,7 @@ test('automatic evolution rejects the V1.0 authoritative baseline as a target', 
 
 test('system evolution proposal remains draft without multiple task evidence', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-evolution-'));
-  const taskRoot = path.join(temporaryRoot, 'task-runs');
-  fs.mkdirSync(taskRoot, { recursive: true });
-  fs.writeFileSync(path.join(taskRoot, 'task-evidence.json'), JSON.stringify({
-    taskId: 'task-evidence',
-    status: 'failed',
-    variant: 'baseline',
-    classification: {},
-    context: { context: {} },
-    execution: {}
-  }));
+  createEvolutionEvidence(temporaryRoot, 'task-evidence', 'failed');
   const result = run('manage-evolution.mjs', [
     'propose',
     '--state-root',
@@ -1006,22 +1045,9 @@ test('system evolution proposal remains draft without multiple task evidence', (
   assert.match(proposal.statusReason, /需要 3 个/);
 });
 
-test('evolution evaluation compares complete cohorts and links every task id', () => {
+test('hand-written Outcome cannot substitute for a bound formal evolution artifact', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-evolution-'));
-  const taskRoot = path.join(temporaryRoot, 'task-runs');
-  fs.mkdirSync(taskRoot, { recursive: true });
-  fs.writeFileSync(path.join(taskRoot, 'task-evidence.json'), JSON.stringify({
-    taskId: 'task-evidence',
-    status: 'completed',
-    variant: 'baseline',
-    classification: {
-      taskType: { value: 'system' },
-      risk: { value: 'low' },
-      complexity: { value: 'small' }
-    },
-    context: { context: {} },
-    execution: { checkSummary: { passed: 1, total: 1, confidence: 'actual' } }
-  }));
+  createEvolutionEvidence(temporaryRoot, 'task-evidence');
   const proposalResult = run('manage-evolution.mjs', [
     'propose',
     '--state-root',
@@ -1042,6 +1068,8 @@ test('evolution evaluation compares complete cohorts and links every task id', (
     '统一完成协议可以减少返工',
     '--evidence-task-ids',
     'task-evidence',
+    '--candidate-variant',
+    'candidate-a',
     '--expected-metrics',
     'firstPassRate,averageRework',
     '--risk',
@@ -1095,32 +1123,14 @@ test('evolution evaluation compares complete cohorts and links every task id', (
     '--candidate-variant',
     'candidate-a',
     '--min-samples',
-    '2'
+    '5'
   ]);
-  assert.equal(evaluation.status, 0, evaluation.stderr);
-  const output = JSON.parse(evaluation.stdout);
-  assert.equal(output.experiment.verdict, 'promote');
-  assert.equal(output.proposal.status, 'accepted');
-  assert.deepEqual(output.experiment.taskIds.sort(), [
-    'baseline-1',
-    'baseline-2',
-    'candidate-1',
-    'candidate-2'
-  ]);
-  assert.equal(output.experiment.comparisons[0].metrics.every((metric) => {
-    return metric.result === 'improved';
-  }), true);
-  const report = fs.readFileSync(path.join(
-    temporaryRoot,
-    'evolution-reports',
-    'evo-evaluate-test.md'
-  ), 'utf8');
-  assert.match(report, /结论：`promote`/);
-  assert.match(report, /baseline-1/);
-  assert.match(report, /candidate-2/);
+  assert.equal(evaluation.status, 1);
+  assert.match(evaluation.stderr, /baseline\/candidate Git artifact/);
+  assert.equal(fs.existsSync(path.join(temporaryRoot, 'evolution', 'experiments')), false);
 });
 
-test('evolution evaluation reports insufficient evidence for incomplete cohorts', () => {
+test('legacy synthetic proposal cannot be treated as an insufficient formal cohort', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-evolution-'));
   const proposalRoot = path.join(temporaryRoot, 'evolution', 'proposals');
   fs.mkdirSync(proposalRoot, { recursive: true });
@@ -1148,16 +1158,13 @@ test('evolution evaluation reports insufficient evidence for incomplete cohorts'
     '--candidate-variant',
     'candidate-a',
     '--min-samples',
-    '1'
+    '5'
   ]);
-  assert.equal(result.status, 0, result.stderr);
-  const output = JSON.parse(result.stdout);
-  assert.equal(output.experiment.verdict, 'insufficient_evidence');
-  assert.equal(output.proposal.status, 'ready');
-  assert.equal(output.experiment.taskIds.length, 0);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /baseline\/candidate Git artifact/);
 });
 
-test('low risk accepted proposal can be promoted and rolled back with real git checks', () => {
+test('manual Outcome rows cannot authorize promotion of an otherwise valid candidate commit', () => {
   const repositoryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-evolution-repo-'));
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-evolution-state-'));
   fs.writeFileSync(path.join(repositoryRoot, 'target.txt'), 'baseline\n');
@@ -1180,20 +1187,7 @@ test('low risk accepted proposal can be promoted and rolled back with real git c
   const candidateRef = runGitCommand(repositoryRoot, ['rev-parse', 'HEAD']);
   runGitCommand(repositoryRoot, ['switch', 'main']);
 
-  const taskRoot = path.join(stateRoot, 'task-runs');
-  fs.mkdirSync(taskRoot, { recursive: true });
-  fs.writeFileSync(path.join(taskRoot, 'task-evidence.json'), JSON.stringify({
-    taskId: 'task-evidence',
-    status: 'completed',
-    variant: 'baseline',
-    classification: {
-      taskType: { value: 'system' },
-      risk: { value: 'low' },
-      complexity: { value: 'small' }
-    },
-    context: { context: {} },
-    execution: { checkSummary: { passed: 1, total: 1, confidence: 'actual' } }
-  }));
+  createEvolutionEvidence(stateRoot, 'task-evidence');
   const proposalResult = run('manage-evolution.mjs', [
     'propose',
     '--state-root',
@@ -1260,10 +1254,12 @@ test('low risk accepted proposal can be promoted and rolled back with real git c
     '--candidate-variant',
     'candidate-a',
     '--min-samples',
-    '1'
+    '5'
   ]);
   assert.equal(evaluation.status, 0, evaluation.stderr);
-  assert.equal(JSON.parse(evaluation.stdout).proposal.status, 'accepted');
+  const evaluated = JSON.parse(evaluation.stdout);
+  assert.equal(evaluated.experiment.verdict, 'insufficient_evidence');
+  assert.equal(evaluated.proposal.status, 'ready');
 
   const promotion = run('manage-evolution.mjs', [
     'promote',
@@ -1275,29 +1271,12 @@ test('low risk accepted proposal can be promoted and rolled back with real git c
     repositoryRoot,
     '--confirm-repository'
   ]);
-  assert.equal(promotion.status, 0, promotion.stderr);
-  const promoted = JSON.parse(promotion.stdout).proposal;
-  assert.equal(promoted.status, 'promoted');
-  assert.equal(fs.readFileSync(path.join(repositoryRoot, 'target.txt'), 'utf8').trim(), 'candidate');
-  assert.equal(promoted.activation.checks.ok, true);
-
-  const rollback = run('manage-evolution.mjs', [
-    'rollback',
-    '--state-root',
-    stateRoot,
-    '--proposal-id',
-    'evo-promotion-test',
-    '--repository-root',
+  assert.equal(promotion.status, 1);
+  assert.match(promotion.stderr, /只有评测结论为 promote/);
+  assert.equal(runGitCommand(repositoryRoot, ['rev-parse', 'HEAD']), runGitCommand(
     repositoryRoot,
-    '--confirm-repository',
-    '--confirm'
-  ]);
-  assert.equal(rollback.status, 0, rollback.stderr);
-  const rolledBack = JSON.parse(rollback.stdout).proposal;
-  assert.equal(rolledBack.status, 'rolled_back');
-  assert.equal(fs.readFileSync(path.join(repositoryRoot, 'target.txt'), 'utf8').trim(), 'baseline');
-  assert.equal(rolledBack.activation.rollbackChecks.ok, true);
-  assert.equal(runGitCommand(repositoryRoot, ['status', '--porcelain=v1']), '');
+    ['rev-parse', 'main']
+  ));
 });
 
 test('high risk proposal fails closed before repository mutation', () => {
@@ -1326,8 +1305,9 @@ test('high risk proposal fails closed before repository mutation', () => {
 test('pending knowledge outcome requires a note', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-outcomes-'));
   const result = run('record-outcome.mjs', [
+    '--compatibility-reason', 'test',
     '--output',
-    path.join(temporaryRoot, 'outcomes.jsonl'),
+    path.join(temporaryRoot, 'legacy-outcomes.jsonl'),
     '--task-id',
     'task-pending',
     '--status',
@@ -1342,8 +1322,9 @@ test('pending knowledge outcome requires a note', () => {
 test('direct outcome recording cannot bypass strong knowledge gates', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-outcomes-'));
   const result = run('record-outcome.mjs', [
+    '--compatibility-reason', 'test',
     '--output',
-    path.join(temporaryRoot, 'outcomes.jsonl'),
+    path.join(temporaryRoot, 'legacy-outcomes.jsonl'),
     '--task-id',
     'task-candidate',
     '--status',
@@ -1360,8 +1341,9 @@ test('direct outcome recording cannot bypass strong knowledge gates', () => {
 test('direct validated outcome recording also requires task lifecycle evidence', () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-outcomes-'));
   const result = run('record-outcome.mjs', [
+    '--compatibility-reason', 'test',
     '--output',
-    path.join(temporaryRoot, 'outcomes.jsonl'),
+    path.join(temporaryRoot, 'legacy-outcomes.jsonl'),
     '--task-id',
     'task-validated',
     '--status',

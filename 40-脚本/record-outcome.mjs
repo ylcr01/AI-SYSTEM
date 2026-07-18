@@ -4,6 +4,7 @@ import { appendOutcome, createOutcomeRecord } from './lib/outcome.mjs';
 import { SYSTEM_ROOT } from './lib/registry.mjs';
 
 const args = parseArgs(process.argv.slice(2));
+const COMPATIBILITY_REASONS = new Set(['historical-import', 'test']);
 
 function required(name) {
   const value = args[name];
@@ -43,6 +44,10 @@ function optionalString(name) {
 }
 
 try {
+  const compatibilityReason = required('compatibility-reason');
+  if (!COMPATIBILITY_REASONS.has(compatibilityReason)) {
+    throw new Error('--compatibility-reason 只能是 historical-import 或 test');
+  }
   const status = required('status');
   const knowledgeDecision = optionalString('knowledge-decision');
   if (['candidate', 'validated', 'promoted'].includes(knowledgeDecision)) {
@@ -72,9 +77,22 @@ try {
     complexity: optionalString('complexity'),
     proposalId: optionalString('proposal-id')
   });
-  const output = path.resolve(args.output ?? path.join(SYSTEM_ROOT, '80-运行状态', 'outcomes.jsonl'));
+  const output = path.resolve(args.output ?? path.join(
+    SYSTEM_ROOT,
+    '80-运行状态',
+    'legacy-outcomes.jsonl'
+  ));
+  if (path.basename(output).toLowerCase() === 'outcomes.jsonl') {
+    throw new Error('outcomes.jsonl 是 TaskRun 权威事件投影，legacy/manual 入口不得写入');
+  }
   const result = appendOutcome(output, record);
-  console.log(JSON.stringify({ ok: true, output, taskId: record.taskId, appended: result.appended }, null, 2));
+  console.log(JSON.stringify({
+    ok: true,
+    compatibility: { mode: 'legacy-manual', reason: compatibilityReason },
+    output,
+    taskId: record.taskId,
+    appended: result.appended
+  }, null, 2));
 } catch (error) {
   console.error('任务结果记录失败: ' + error.message);
   process.exitCode = 1;

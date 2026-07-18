@@ -12,8 +12,12 @@ import {
   resolveDecisionGate
 } from './decision-gate.mjs';
 import { assertKnowledgeDecisionGate, assertTaskId } from './knowledge-gate.mjs';
-import { appendOutcome, createOutcomeRecord } from './outcome.mjs';
-import { runGit, SYSTEM_ROOT } from './registry.mjs';
+import {
+  createOutcomeRecord,
+  outcomeProjectionPath,
+  reconcileOutcomeProjection
+} from './outcome.mjs';
+import { findGitRoot, runGit, SYSTEM_ROOT } from './registry.mjs';
 import { assertExecutableV1Root } from './request-intake.mjs';
 import {
   createRootTask,
@@ -28,6 +32,7 @@ import {
   readTaskRun,
   releaseTaskRunLock,
   removeNewTaskRun,
+  taskRunFinishedEvent,
   taskRunEventDirectory,
   taskRunViewPath
 } from './task-run-store.mjs';
@@ -214,6 +219,95 @@ function captureGit(gitRoot) {
     dirty: status === null ? null : status.length > 0,
     status: status ?? [],
     confidence: status === null ? 'unavailable' : 'actual'
+  };
+}
+
+function evolutionArtifactHash(artifact) {
+  const { artifactHash: ignored, ...unsigned } = artifact ?? {};
+  return crypto.createHash('sha256')
+    .update('evolution-artifact-v1\0' + JSON.stringify(unsigned))
+    .digest('hex');
+}
+
+function evolutionActivation(stateRoot, proposalId, variant, context) {
+  if (!proposalId) {
+    return { proposalId: null, role: null, artifactHash: null };
+  }
+  const proposalPath = path.join(stateRoot, 'evolution', 'proposals', proposalId + '.json');
+  if (!fs.existsSync(proposalPath)) {
+    throw new Error('proposalId 不存在，不能启动演化 TaskRun: ' + proposalId);
+  }
+  const proposal = JSON.parse(fs.readFileSync(proposalPath, 'utf8'));
+  if (proposal.schemaVersion !== 2 || proposal.proposalId !== proposalId) {
+    throw new Error('演化 TaskRun 只能绑定带不可变 Git artifact 的 schemaVersion 2 提案');
+  }
+  const role = variant === 'baseline'
+    ? 'baseline'
+    : variant === proposal.candidate?.variant ? 'candidate' : null;
+  if (!role || (role === 'candidate' && variant === 'baseline')) {
+    throw new Error('TaskRun variant 必须是 baseline 或提案声明的 candidate variant');
+  }
+  const artifact = role === 'baseline' ? proposal.baseline?.artifact : proposal.candidate?.artifact;
+  if (!artifact
+    || artifact.kind !== 'git-target-artifact'
+    || artifact.artifactHash !== evolutionArtifactHash(artifact)
+    || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(artifact.commitSha ?? '')
+    || !/^[a-f0-9]{64}$/.test(artifact.artifactHash ?? '')) {
+    throw new Error('演化提案缺少可验证的 ' + role + ' Git artifact');
+  }
+  const candidateRoots = [context.context?.gitRoot, SYSTEM_ROOT]
+    .filter(Boolean)
+    .map((root) => findGitRoot(root))
+    .filter(Boolean);
+  const seen = new Set();
+  let activationGitRoot = null;
+  for (const root of candidateRoots) {
+    const resolved = fs.realpathSync.native(root);
+    const identity = resolved.toLowerCase();
+    if (seen.has(identity)) {
+      continue;
+    }
+    seen.add(identity);
+    if (runGit(resolved, ['rev-parse', 'HEAD']) !== artifact.commitSha) {
+      continue;
+    }
+    const matchesTargets = artifact.targetFiles.every((target) => (
+      runGit(resolved, ['rev-parse', 'HEAD:' + target.path]) === target.blobHash
+    ));
+    if (matchesTargets) {
+      activationGitRoot = resolved;
+      break;
+    }
+  }
+  if (!activationGitRoot) {
+    throw new Error('演化 TaskRun 必须从提案 ' + role
+      + ' artifact 的干净隔离工作树启动，variant 标签不能替代代码证据');
+  }
+  const routedFiles = new Set([
+    ...(context.filesToRead ?? []),
+    ...(context.skills ?? []).map((skill) => skill.absolutePath)
+  ].filter(Boolean).map((filePath) => comparableGitPath(path.resolve(filePath))));
+  const activatedTargetFiles = artifact.targetFiles.map((target) => {
+    const absolutePath = path.resolve(activationGitRoot, ...target.path.split('/'));
+    return {
+      path: target.path,
+      blobHash: target.blobHash,
+      routed: routedFiles.has(comparableGitPath(absolutePath))
+    };
+  });
+  return {
+    proposalId,
+    role,
+    artifactHash: artifact.artifactHash,
+    commitSha: artifact.commitSha,
+    treeHash: artifact.treeHash,
+    targetFingerprint: artifact.targetFingerprint,
+    activationGitRoot,
+    activatedTargetFiles,
+    activationMode: activatedTargetFiles.every((target) => target.routed)
+      ? 'instruction-routed'
+      : 'artifact-only',
+    confidence: 'actual'
   };
 }
 
@@ -668,7 +762,22 @@ export function linkTaskObservability(options = {}) {
       }
     }
   }
-  return { linked, skipped };
+  let outcomeProjection = null;
+  let projectionError = null;
+  if (linked.length > 0) {
+    try {
+      const projection = reconcileOutcomeProjection({ stateRoot });
+      outcomeProjection = {
+        projectionHash: projection.contentHash,
+        complete: projection.complete,
+        integrityComplete: projection.integrityComplete,
+        coverage: projection.coverage
+      };
+    } catch (error) {
+      projectionError = error.message;
+    }
+  }
+  return { linked, skipped, outcomeProjection, projectionError };
 }
 
 function textDigest(value) {
@@ -901,6 +1010,12 @@ function startTaskLocked(options = {}) {
       ...listFiles(path.join(SYSTEM_ROOT, '50-检查规则'))
     ];
     const now = new Date().toISOString();
+    const evolution = evolutionActivation(
+      stateRoot,
+      options.proposalId ?? null,
+      options.variant ?? 'baseline',
+      context
+    );
     const baselineAuthority = captureAuthoritySnapshot(context.context.gitRoot);
     const baselineFiles = captureFiles(instructionFiles, [context.context.gitRoot, SYSTEM_ROOT]);
     createdRootTask = legacyCompatibility !== null && !options.rootTaskId;
@@ -940,7 +1055,7 @@ function startTaskLocked(options = {}) {
         complexity: measurement(options.complexity ?? null, options.complexity ? 'reported' : 'unavailable')
       },
       evolution: {
-        proposalId: options.proposalId ?? null
+        ...evolution
       },
       decisionGate: emptyDecisionGate(),
       context,
@@ -1151,6 +1266,28 @@ function releaseTerminalTaskLease(task, stateRoot) {
   });
 }
 
+function assertOutcomeProjectionContainsTask(task, stateRoot, taskRunLock, projection) {
+  const finishedEvent = taskRunFinishedEvent(readTaskRun({
+    stateRoot,
+    taskId: task.taskId,
+    lock: taskRunLock
+  }));
+  const projected = projection.records.find((record) => record.taskId === task.taskId);
+  if (projected?.authority?.eventHash === finishedEvent.eventHash) {
+    return projected;
+  }
+  const anomaly = projection.anomalies.find((item) => item.taskId === task.taskId);
+  if (anomaly?.code === 'task-run-root-binding-missing-or-conflicting') {
+    throw new Error('TaskRun 已终态，但 RootTask 缺少精确 task.finished 事件绑定；'
+      + '系统不会自动采用 legacy-unavailable 结果，需要显式 state-repair');
+  }
+  if (anomaly && anomaly.retryable === false) {
+    throw new Error('TaskRun 已终态，但 Outcome 权威源不可验证（'
+      + anomaly.code + '/' + (anomaly.errorCode ?? 'unavailable') + '）；需要修复权威事件后重试');
+  }
+  throw new Error('TaskRun/RootTask 终态已提交，但 Outcome 权威投影尚未包含当前 TaskRun；请重试 finish');
+}
+
 function finishTaskLocked(options = {}) {
   if (!options.taskId) {
     throw new Error('缺少 taskId');
@@ -1192,10 +1329,24 @@ function finishTaskLocked(options = {}) {
       })
       : null;
     leaseRelease ??= releaseTerminalTaskLease(task, stateRoot);
+    const outcomeProjection = reconcileOutcomeProjection({
+      stateRoot,
+      lockTimeoutMs: options.outcomeLockTimeoutMs
+    });
+    assertOutcomeProjectionContainsTask(task, stateRoot, options.taskRunLock, outcomeProjection);
     return {
       task,
       filePath,
       stateRoot,
+      outcomeAppended: outcomeProjection.addedTaskIds.includes(task.taskId),
+      outcomeProjected: true,
+      outcomeProjectionHash: outcomeProjection.contentHash,
+      outcomeProjectionComplete: outcomeProjection.complete,
+      outcomeProjectionIntegrityComplete: outcomeProjection.integrityComplete,
+      outcomeProjectionCoverage: outcomeProjection.coverage,
+      outcomeProjectionAnomalies: outcomeProjection.anomalies,
+      outcomeLegacyArchive: outcomeProjection.legacyArchive,
+      outcomeUntrustedProjectionArchive: outcomeProjection.untrustedProjectionArchive,
       rootOutcomeRecorded: rootOutcome ? !rootOutcome.idempotent : false,
       leaseRelease,
       idempotent: true
@@ -1287,7 +1438,7 @@ function finishTaskLocked(options = {}) {
     checkProvenance,
     evidence: options.knowledgeEvidence ?? []
   });
-  const outcome = createOutcomeRecord({
+  createOutcomeRecord({
     taskId: task.taskId,
     variant: task.variant,
     status,
@@ -1318,8 +1469,10 @@ function finishTaskLocked(options = {}) {
     observabilityTaskId: observability?.available ? options.turnId : null,
     proposalId: task.evolution?.proposalId ?? null
   });
-  const outcomesPath = path.resolve(options.outcomes ?? path.join(stateRoot, 'outcomes.jsonl'));
-  const appended = appendOutcome(outcomesPath, outcome);
+  const outcomesPath = outcomeProjectionPath(stateRoot);
+  if (options.outcomes && path.resolve(options.outcomes) !== outcomesPath) {
+    throw new Error('finish 的 Outcome 投影路径固定在当前 stateRoot，不能使用自定义 --outcomes');
+  }
 
   task.status = status;
   task.schemaVersion = Math.max(Number(task.schemaVersion ?? 0), 5);
@@ -1351,11 +1504,6 @@ function finishTaskLocked(options = {}) {
     confidence: knowledgeDecision === null ? 'unavailable' : 'reported',
     evidence: options.knowledgeEvidence ?? []
   };
-  task.evidence.push({
-    type: 'outcome',
-    path: outcomesPath,
-    confidence: 'actual'
-  });
   if (checks) {
     task.evidence.push({ type: 'checks', confidence: checksSummary.confidence });
   }
@@ -1369,14 +1517,27 @@ function finishTaskLocked(options = {}) {
       rootTaskId: task.rootTaskId,
       taskId: task.taskId,
       taskRunLock: options.taskRunLock
-    })
+      })
     : null;
   const leaseRelease = releaseTerminalTaskLease(task, stateRoot);
+  const outcomeProjection = reconcileOutcomeProjection({
+    stateRoot,
+    lockTimeoutMs: options.outcomeLockTimeoutMs
+  });
+  assertOutcomeProjectionContainsTask(task, stateRoot, options.taskRunLock, outcomeProjection);
   return {
     task,
     filePath,
     stateRoot,
-    outcomeAppended: appended.appended,
+    outcomeAppended: outcomeProjection.addedTaskIds.includes(task.taskId),
+    outcomeProjected: true,
+    outcomeProjectionHash: outcomeProjection.contentHash,
+    outcomeProjectionComplete: outcomeProjection.complete,
+    outcomeProjectionIntegrityComplete: outcomeProjection.integrityComplete,
+    outcomeProjectionCoverage: outcomeProjection.coverage,
+    outcomeProjectionAnomalies: outcomeProjection.anomalies,
+    outcomeLegacyArchive: outcomeProjection.legacyArchive,
+    outcomeUntrustedProjectionArchive: outcomeProjection.untrustedProjectionArchive,
     rootOutcomeRecorded: rootOutcome ? !rootOutcome.idempotent : false,
     leaseRelease,
     idempotent: false

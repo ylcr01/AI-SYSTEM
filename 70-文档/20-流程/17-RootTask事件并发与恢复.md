@@ -10,17 +10,17 @@
 
 | 类型 | 本轮事实 |
 | --- | --- |
-| 已提交 Git 基线 | `97589305ae2201b9a31c593259ca6ce46d7b3b20` 已提交 RootTask 代际锁、候选状态机预校验、完整 pending 写入、最终路径不可覆盖发布和创建回滚哈希绑定。 |
-| 当前工作树候选 | 当前后续候选不改变本文 RootTask 协议；它为 Request 增加局部创建恢复，详见 [18-Request事件并发与创建恢复.md](18-Request事件并发与创建恢复.md)。最终身份以 Git 历史为准。 |
-| 文档宣称 | 本文描述候选实现的协议、适用边界和恢复要求；不能替代代码、事件文件或可复现运行结果。 |
+| 已提交 Git 基线 | `ee6af0fb6452cdf67f3d3dab99c466d4372c8a1e` 已包含 RootTask 代际锁和 Request→RootTask 创建恢复；它尚未包含 Outcome 权威投影。 |
+| 当前工作树候选 | 候选为 `task-run.finished` 增加精确 `taskFinishedEventHash`，在 TaskRun 终态后主动 reconciliation RootTask，再重建 Outcome 投影。最终身份以 Git 历史为准。 |
+| 文档宣称 | 本文描述已提交 RootTask 协议及未提交 Outcome 扩展的适用边界和恢复要求；不能替代代码、事件文件或可复现运行结果。 |
 | 可复现运行结果 | 临时状态目录中的机械并发与故障注入测试通过；当前本机 15 个既有 RootTask 在候选代码下均可读取。两者分别是机械测试和状态快照。 |
 | 长期目标 | 形成可恢复的 Request、RootTask、TaskRun、Outcome、交付和外部副作用闭环，并以真实 V1 cohort 证明净收益。当前尚未达到。 |
 
-## 2. 本轮关闭的问题
+## 2. 已提交 RootTask 协议关闭的历史问题
 
-已提交基线中，RootTask 公开变更会先读当前事件链，再直接以 `wx` 写下一序号文件，但没有同一 RootTask 的跨进程串行化。两个写入者可以同时从同一链头构造不同事件：一个写入成功，另一个通常因路径已存在失败；更严重的是，陈旧快照构造的事件可能具有合法序号和哈希，却违反预算、范围、排除、交付或验收状态机，使整个 RootTask 后续无法读取。
+本轮收敛起点中，RootTask 公开变更会先读当前事件链，再直接以 `wx` 写下一序号文件，但没有同一 RootTask 的跨进程串行化。两个写入者可以同时从同一链头构造不同事件：一个写入成功，另一个通常因路径已存在失败；更严重的是，陈旧快照构造的事件可能具有合法序号和哈希，却违反预算、范围、排除、交付或验收状态机，使整个 RootTask 后续无法读取。
 
-候选实现关闭以下局部问题：
+`ee6af0f` 已提交实现关闭以下局部问题：
 
 - 同一 `stateRoot/rootTaskId` 的公开 RootTask 变更在本机串行化；
 - 每次变更都在锁内重新读取完整事件链，不沿用锁外业务快照；
@@ -74,16 +74,17 @@
 TaskRun mutation lock
   → RootTask mutation lock
     → RootTask event publication
+      → Outcome projection global lock
 ```
 
-适用操作包括 TaskRun 关联、TaskRun 终态投影和正式交付。禁止在持有 RootTask 锁时首次取得 TaskRun 锁。可执行基线一旦发现任何已关联 TaskRun 就拒绝冻结，以消除旧实现为检查 TaskRun 终态而形成的反向取锁路径。
+适用操作包括 TaskRun 关联、TaskRun 终态投影和正式交付。禁止在持有 RootTask 锁时首次取得 TaskRun 锁。候选在 Task/Root 锁都释放后才取得 Outcome 全局锁，并从权威事件重读；不在 Outcome 锁内反向取得对象写锁。可执行基线一旦发现任何已关联 TaskRun 就拒绝冻结，以消除旧实现为检查 TaskRun 终态而形成的反向取锁路径。
 
 该顺序只防止这两个对象之间的进程内/本机锁环，不提供跨对象原子事务：
 
 - `start` 仍是先写 TaskRun、再关联 RootTask；
-- `finish` 仍是先写 TaskRun 终态、再投影 RootTask；
+- `finish` 仍是先写 TaskRun 终态、再投影 RootTask；候选用精确 finish event hash 检测 ABA，并在重试时主动补齐 Root 绑定和 Outcome 投影；
 - `deliver` 的 RootTask 事件和工作树租约释放仍是两个持久步骤；
-- Request→RootTask 已有局部主动事务恢复日志，但仍非原子事务；TaskRun、RootTask、共享 `outcomes.jsonl` 和演化输入尚无统一提交日志。
+- Request→RootTask 已有局部主动事务恢复日志；候选的 TaskRun→RootTask→Outcome 有精确绑定和 reconciliation。二者仍非原子事务，也没有覆盖 Git、Proposal、检查副作用或外部系统的统一提交日志。
 
 因此进程在步骤之间崩溃时，重试可以处理已实现的幂等路径，但当前没有后台协调器自动发现和修复所有半完成跨对象操作。
 
@@ -120,11 +121,13 @@ TaskRun mutation lock
 
 - Request 已有本机全局锁、不可变事件和 Request→RootTask 主动恢复日志，但没有后台、多机、断电持久性或跨全部生命周期对象的原子事务；
 - Request 的损坏、未知或绑定冲突 active 会使全局 recover-all 失败关闭并阻断该 `stateRoot` 的全部 Request 变更，doctor/quarantine 尚未实现；
-- `outcomes.jsonl` 仍是可重复追加的兼容投影，尚不能由 TaskRun/RootTask 权威事件自动对账重建；
-- 演化 evaluator 仍可能把重复或不存在的旧 Outcome 当作独立样本，不能据此证明有效晋升；
+- Outcome 权威投影和 RootTask 级演化已有未提交候选与机械测试，但迁移前 25 个 terminal authority 中 0 个有精确 Root 绑定，旧状态不能自动回填为正式样本；
+- 候选投影仍没有跨对象一致高水位或后台协调器，正式演化也因 cohort assignment 和宿主分母缺失而禁止自动晋升；
 - metrics 扫描尚需对单个坏 RootTask 做隔离和高水位快照，避免一个坏对象阻断全部报告；
 - 没有经过演练的状态备份、恢复、doctor 和跨对象 reconciliation；
 - 没有完整宿主目标 envelope、目标边界映射、首次完成声明和外部副作用总账；
 - 没有多机 fencing、共享存储一致性协议或断电持久性证明。
 
 在这些缺口关闭并形成真实 cohort 前，不得把本轮提交描述为“完整闭环已经稳定运行”或“自我升级已经有效”。
+
+Outcome 的投影、归档、覆盖和演化样本协议见 [19-Outcome投影与演化样本完整性.md](19-Outcome投影与演化样本完整性.md)。

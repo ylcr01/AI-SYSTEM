@@ -18,8 +18,11 @@ import { readServiceScopes } from './service-scope.mjs';
 import {
   acquireTaskRunLock,
   assertTaskRunLock,
+  listTaskRunAuthorityIds,
   readTaskRun,
-  releaseTaskRunLock
+  readTaskRunAuthority,
+  releaseTaskRunLock,
+  taskRunFinishedEvent
 } from './task-run-store.mjs';
 import {
   assertTaskWorktreeLease,
@@ -220,6 +223,7 @@ function readEvents(stateRoot, rootTaskId) {
     throw new Error('RootTask 缺少创建事件');
   }
   let previousEventHash = null;
+  const eventIds = new Set();
   return files.map((fileName, index) => {
     const expectedFileName = String(index + 1).padStart(6, '0') + '.json';
     if (fileName !== expectedFileName) {
@@ -231,12 +235,16 @@ function readEvents(stateRoot, rootTaskId) {
       || event.rootTaskId !== rootTaskId
       || event.sequence !== index + 1
       || !EVENT_TYPES.has(event.eventType)
+      || typeof event.eventId !== 'string'
+      || event.eventId.trim() === ''
+      || eventIds.has(event.eventId)
       || !Number.isFinite(Date.parse(event.occurredAt))
       || event.previousEventHash !== previousEventHash
       || !CONTENT_HASH_PATTERN.test(storedHash ?? '')
       || eventHash(unsignedEvent) !== storedHash) {
       throw new Error('RootTask 事件链校验失败: ' + fileName);
     }
+    eventIds.add(event.eventId);
     previousEventHash = storedHash;
     return event;
   });
@@ -463,16 +471,22 @@ function rootTaskFromEvents(events) {
       throw new Error('RootTask 结果事件引用未关联的 TaskRun');
     }
     if (event.eventType === 'task-run.finished') {
+      const taskFinishedEventHash = event.data?.taskFinishedEventHash ?? null;
       if (taskRunResults.some((item) => item.taskId === taskId)
         || !TERMINAL_STATUSES.has(event.data?.status)
-        || !Number.isFinite(Date.parse(event.data?.finishedAt))) {
+        || !Number.isFinite(Date.parse(event.data?.finishedAt))
+        || (taskFinishedEventHash !== null
+          && !CONTENT_HASH_PATTERN.test(taskFinishedEventHash))) {
         throw new Error('RootTask TaskRun 终态事件无效');
       }
       taskRunResults.push({
         eventId: event.eventId,
+        eventHash: event.eventHash,
         taskId,
         status: event.data.status,
         finishedAt: event.data.finishedAt,
+        taskFinishedEventHash: taskFinishedEventHash?.toLowerCase() ?? null,
+        sourceConfidence: taskFinishedEventHash === null ? 'legacy-unavailable' : 'actual',
         recordedAt: event.occurredAt
       });
       continue;
@@ -1122,7 +1136,8 @@ export function recordTaskRunOutcome(options = {}) {
   }
   assertRootTaskLock(options.rootTaskLock, { stateRoot, rootTaskId });
   const current = readRootTask({ stateRoot, rootTaskId });
-  const task = readTaskRun({ stateRoot, taskId, lock: options.taskRunLock }).task;
+  const taskSnapshot = readTaskRun({ stateRoot, taskId, lock: options.taskRunLock });
+  const task = taskSnapshot.task;
   if (!current.rootTask.taskRunIds.includes(taskId)
     || task.rootTaskId !== rootTaskId
     || !TERMINAL_STATUSES.has(task.status)
@@ -1131,20 +1146,96 @@ export function recordTaskRunOutcome(options = {}) {
   }
   const existing = current.rootTask.outcome.taskRuns.results.find((item) => item.taskId === taskId);
   if (existing) {
-    if (existing.status !== task.status || existing.finishedAt !== task.finishedAt) {
+    if (existing.status !== task.status
+      || existing.finishedAt !== task.finishedAt) {
       throw new Error('RootTask 已记录的 TaskRun 终态与当前事实冲突');
+    }
+    if (existing.taskFinishedEventHash === null) {
+      return { ...current, idempotent: true };
+    }
+    const finishedEvent = taskRunFinishedEvent(taskSnapshot);
+    if (existing.taskFinishedEventHash !== finishedEvent.eventHash) {
+      throw new Error('RootTask 已记录的 TaskRun 源事件代际与当前事实冲突');
     }
     return { ...current, idempotent: true };
   }
+  const finishedEvent = taskRunFinishedEvent(taskSnapshot);
   appendEvent(stateRoot, rootTaskId, 'task-run.finished', {
     taskId,
     status: task.status,
-    finishedAt: task.finishedAt
+    finishedAt: task.finishedAt,
+    taskFinishedEventHash: finishedEvent.eventHash
   }, {
     lock: options.rootTaskLock,
     expectedPreviousEventHash: lastEventHash(current)
   });
   return { ...readRootTask({ stateRoot, rootTaskId }), idempotent: false };
+}
+
+export function reconcileTaskRunOutcomes(options = {}) {
+  const stateRoot = resolveStateRoot(options.stateRoot);
+  const results = [];
+  const anomalies = [];
+  for (const taskId of listTaskRunAuthorityIds({ stateRoot })) {
+    let snapshot;
+    try {
+      snapshot = readTaskRunAuthority({ stateRoot, taskId });
+    } catch (error) {
+      anomalies.push({
+        taskId,
+        code: 'task-run-authority-unreadable',
+        errorCode: error?.code ?? error?.name ?? 'Error'
+      });
+      continue;
+    }
+    if (!TERMINAL_STATUSES.has(snapshot.task.status)) {
+      continue;
+    }
+    const finishedEvents = snapshot.events.filter((event) => event.eventType === 'task.finished');
+    if (finishedEvents.length !== 1 || finishedEvents[0].schemaVersion !== 2) {
+      anomalies.push({
+        taskId,
+        code: 'legacy-or-ambiguous-task-finished',
+        eventCount: finishedEvents.length,
+        eventSchemaVersions: finishedEvents.map((event) => event.schemaVersion)
+      });
+      continue;
+    }
+    if (!snapshot.task.rootTaskId) {
+      throw new Error('事件支持的终态 TaskRun 缺少 rootTaskId: ' + taskId);
+    }
+    const recorded = recordTaskRunOutcome({
+      stateRoot,
+      rootTaskId: snapshot.task.rootTaskId,
+      taskId
+    });
+    const projected = recorded.rootTask.outcome.taskRuns.results
+      .find((item) => item.taskId === taskId);
+    results.push({
+      taskId,
+      rootTaskId: snapshot.task.rootTaskId,
+      repaired: !recorded.idempotent,
+      taskFinishedEventHash: projected?.taskFinishedEventHash ?? null,
+      sourceConfidence: projected?.sourceConfidence ?? 'unavailable'
+    });
+  }
+  return { stateRoot, results, anomalies };
+}
+
+function assertFormalTaskRunAuthority(rootTask, taskSnapshot) {
+  const task = taskSnapshot.task;
+  const result = rootTask.outcome.taskRuns.results.find((item) => item.taskId === task.taskId);
+  const finishedEvent = taskRunFinishedEvent(taskSnapshot);
+  if (task.schemaVersion < 6
+    || task.compatibility !== null
+    || task.coordination?.mode !== 'formal-worktree-lease'
+    || task.rootTaskId !== rootTask.rootTaskId
+    || result?.status !== task.status
+    || result?.finishedAt !== task.finishedAt
+    || result?.taskFinishedEventHash !== finishedEvent.eventHash
+    || result?.sourceConfidence !== 'actual') {
+    throw new Error('正式 V1.0 交付与验收要求 schema 6 TaskRun 和精确 task.finished→RootTask 权威绑定；legacy-unavailable 必须先显式 state-repair');
+  }
 }
 
 export function recordDelivery(options = {}) {
@@ -1159,7 +1250,8 @@ export function recordDelivery(options = {}) {
     ));
   }
   assertTaskRunLock(options.taskRunLock, { stateRoot, taskId });
-  const task = readTaskRun({ stateRoot, taskId, lock: options.taskRunLock }).task;
+  const taskSnapshot = readTaskRun({ stateRoot, taskId, lock: options.taskRunLock });
+  const task = taskSnapshot.task;
   const rootTaskId = assertRootTaskId(task.rootTaskId);
   const evidenceReference = normalizeSourceReference(options.evidenceReference);
   const beforeLock = readRootTask({ stateRoot, rootTaskId });
@@ -1198,6 +1290,9 @@ export function recordDelivery(options = {}) {
     }
     const formalV1 = current.rootTask.versions.metricContractVersion === 'V1.0'
       && current.rootTask.versions.statisticalDefinitionVersion === 'V1.0';
+    if (formalV1) {
+      assertFormalTaskRunAuthority(current.rootTask, taskSnapshot);
+    }
     const artifact = formalV1 ? deliveryArtifact(task, evidenceReference) : null;
     const deliveryEvent = appendEvent(stateRoot, rootTaskId, 'delivery.recorded', {
       taskId,
@@ -1247,6 +1342,13 @@ export function recordAcceptance(options = {}) {
   const delivery = current.rootTask.outcome.deliveries.at(-1);
   if (!delivery) {
     throw new Error('验收必须关联已经记录的正式交付');
+  }
+  if (current.rootTask.versions.metricContractVersion === 'V1.0'
+    && current.rootTask.versions.statisticalDefinitionVersion === 'V1.0') {
+    assertFormalTaskRunAuthority(current.rootTask, readTaskRunAuthority({
+      stateRoot,
+      taskId: delivery.taskId
+    }));
   }
   const evidenceReference = normalizeSourceReference(options.evidenceReference);
   const baseline = current.rootTask.executionBaseline;

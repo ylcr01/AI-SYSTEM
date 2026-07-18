@@ -19,6 +19,10 @@ import {
   removeNewRootTask
 } from '../40-脚本/lib/root-task.mjs';
 import {
+  readTaskRunAuthority,
+  taskRunFinishedEvent
+} from '../40-脚本/lib/task-run-store.mjs';
+import {
   acquireRootTaskLock,
   assertRootTaskLock,
   releaseRootTaskLock,
@@ -321,6 +325,14 @@ test('delivery and user acceptance events aggregate at RootTask without activati
   ]);
   assert.equal(finished.status, 0, finished.stderr);
   assert.equal(JSON.parse(finished.stdout).rootOutcomeRecorded, true);
+  const taskAuthority = readTaskRunAuthority({ stateRoot, taskId: task.taskId });
+  const finishedEvent = taskRunFinishedEvent(taskAuthority);
+  const rootAfterFinish = readRootTask({ stateRoot, rootTaskId: task.rootTaskId }).rootTask;
+  assert.equal(
+    rootAfterFinish.outcome.taskRuns.results[0].taskFinishedEventHash,
+    finishedEvent.eventHash
+  );
+  assert.equal(rootAfterFinish.outcome.taskRuns.results[0].sourceConfidence, 'actual');
 
   const repaired = run([
     'finish', '--state-root', stateRoot,

@@ -56,6 +56,39 @@ function gateInput(overrides = {}) {
 
 const AUTHORITY_BASELINE_PATH = '70-文档/10-架构/40-AI软件工程操作系统V1.0权威基线.md';
 
+function writeEvolutionProposalFixture(stateRoot, proposalId) {
+  const commitSha = runGit(SYSTEM_ROOT, ['rev-parse', 'HEAD']).trim();
+  const targetFiles = [{
+    path: AUTHORITY_BASELINE_PATH,
+    blobHash: runGit(SYSTEM_ROOT, [
+      'rev-parse', commitSha + ':' + AUTHORITY_BASELINE_PATH
+    ]).trim()
+  }];
+  const artifact = {
+    schemaVersion: 1,
+    kind: 'git-target-artifact',
+    repositoryIdentity: 'decision-gate-test',
+    repositoryRoot: SYSTEM_ROOT,
+    commitSha,
+    treeHash: runGit(SYSTEM_ROOT, ['rev-parse', commitSha + '^{tree}']).trim(),
+    targetFiles,
+    targetFingerprint: crypto.createHash('sha256')
+      .update(JSON.stringify(targetFiles))
+      .digest('hex')
+  };
+  artifact.artifactHash = crypto.createHash('sha256')
+    .update('evolution-artifact-v1\0' + JSON.stringify(artifact))
+    .digest('hex');
+  const proposalRoot = path.join(stateRoot, 'evolution', 'proposals');
+  fs.mkdirSync(proposalRoot, { recursive: true });
+  fs.writeFileSync(path.join(proposalRoot, proposalId + '.json'), JSON.stringify({
+    schemaVersion: 2,
+    proposalId,
+    baseline: { artifact },
+    candidate: { variant: 'candidate-a', artifact: null }
+  }));
+}
+
 test('decision gate proceeds without material signals', () => {
   const gate = evaluateDecisionGate(gateInput(), '2026-07-15T00:00:00.000Z');
   assert.equal(gate.decision, 'proceed');
@@ -225,10 +258,12 @@ test('authority baseline changes are blocked for normal tasks and confirmed for 
   assert.equal(blocked.status, 0, blocked.stderr);
   assert.equal(JSON.parse(blocked.stdout).task.decisionGate.decision, 'blocked');
 
+  const evolutionProposalId = 'evo-authority-test';
+  writeEvolutionProposalFixture(stateRoot, evolutionProposalId);
   const evolutionStart = run([
     'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot, '--cwd', SYSTEM_ROOT,
     '--intent', '自动演化尝试修改权威基线', '--system-area', 'evolution',
-    '--authority-change', 'amendment', '--proposal-id', 'evo-authority-test'
+    '--authority-change', 'amendment', '--proposal-id', evolutionProposalId
   ]);
   assert.equal(evolutionStart.status, 0, evolutionStart.stderr);
   const evolutionTaskId = JSON.parse(evolutionStart.stdout).task.taskId;

@@ -153,8 +153,8 @@ function completeAcceptedRoot(directory, stateRoot, registry, rootTaskId) {
   const baseline = run([
     'baseline-freeze', '--state-root', stateRoot, '--root-task-id', rootTaskId,
     '--scope-hash', hash('metric report scope'), '--acceptance-hash', criteriaHash,
-    '--budget-ms', '3600000', '--budget-source', 'user-agreed',
-    '--evidence-ref', 'user:metric-report-3600000ms-budget'
+    '--workflow-tier', 'T2', '--acceptance-criteria-source', 'user_defined',
+    '--change-kind', 'feature'
   ]);
   assert.equal(baseline.status, 0, baseline.stderr);
   const repository = prepareDeliveryRepository(directory);
@@ -166,6 +166,9 @@ function completeAcceptedRoot(directory, stateRoot, registry, rootTaskId) {
     '--intent', '完成指标报告成功样本'
   ]);
   assert.equal(started.status, 0, started.stderr);
+  const startedTask = JSON.parse(started.stdout).task;
+  assert.equal(startedTask.workflowTier, 'T2');
+  assert.equal(startedTask.policyId, 'alpha-lite-v1');
   const gateFile = path.join(directory, 'proceed-gate.json');
   fs.writeFileSync(gateFile, JSON.stringify({
     context: {
@@ -190,6 +193,16 @@ function completeAcceptedRoot(directory, stateRoot, registry, rootTaskId) {
   assert.equal(finished.status, 0, finished.stderr);
   const finishedTask = JSON.parse(finished.stdout).task;
   assert.equal(finishedTask.execution.verificationSnapshot.changedFiles[0], 'result.txt');
+  assert.equal(finishedTask.execution.alphaLiteCheckPolicy.requestedProfile, 'standard');
+  assert.equal(finishedTask.execution.alphaLiteCheckPolicy.effectiveProfile, 'standard');
+  assert.deepEqual(finishedTask.outcome.humanInterventionCount, {
+    value: null,
+    confidence: 'unavailable'
+  });
+  assert.deepEqual(finishedTask.outcome.failureReason, {
+    value: null,
+    confidence: 'unavailable'
+  });
   git(repository, ['add', 'result.txt']);
   git(repository, ['commit', '-m', 'checked delivery']);
   const checkedCommit = git(repository, ['rev-parse', 'HEAD']);
@@ -292,6 +305,11 @@ test('metric report keeps failures in denominators and separates coverage', () =
     'effective-nonduplicate-non-out-of-scope-host-goals'
   );
   assert.equal(report.observedCohort.sourcePopulationScope, 'request-intake-recorded-cohort');
+  assert.equal(report.observedAlphaLite.populationScope, 'observed-alpha-cohort');
+  assert.equal(report.observedAlphaLite.hostPopulationCoverage.confidence, 'unavailable');
+  assert.equal(report.observedAlphaLite.eligibleFormalRootTaskCount, 1);
+  assert.equal(report.observedAlphaLite.classes['formal-v1'].tierDistribution.T2, 1);
+  assert.equal(report.observedAlphaLite.classes['formal-v1'].percentiles.status, 'unavailable');
   assert.equal(report.observedCohort.northStar.value, 0.5);
   assert.equal(report.observedCohort.northStar.numerator, 1);
   assert.equal(report.observedCohort.northStar.denominator, 2);

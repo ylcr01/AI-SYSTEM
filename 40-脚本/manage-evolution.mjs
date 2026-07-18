@@ -1,4 +1,8 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from './lib/args.mjs';
+import { loadAlphaLitePolicy } from './lib/alpha-lite-policy.mjs';
+import { decideAlphaLiteEvolutionAction } from './lib/alpha-lite-governance.mjs';
 import {
   createProposal,
   evaluateProposal,
@@ -12,6 +16,12 @@ import {
 
 const args = parseArgs(process.argv.slice(2));
 const command = args._[0];
+const alphaLitePolicy = loadAlphaLitePolicy(path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '10-注册表',
+  'alpha-lite-policy.json'
+));
 
 function optionalString(name) {
   const value = args[name];
@@ -27,6 +37,26 @@ function required(name) {
     throw new Error('缺少参数 --' + name);
   }
   return value;
+}
+
+function alphaLiteEvolutionDecision(action, options = {}) {
+  const compatibilityReason = optionalString('compatibility-reason');
+  const decision = decideAlphaLiteEvolutionAction({
+    mode: alphaLitePolicy.mode,
+    action,
+    evidenceClass: compatibilityReason === 'test' ? 'mechanical-test' : 'formal-effect',
+    mechanicalFixture: compatibilityReason === 'test',
+    promotionAuthorized: options.promotionAuthorized === true,
+    targetWasPromoted: options.targetWasPromoted === true
+  });
+  if (!decision.allowed && options.deferDenied !== true) {
+    throw new Error('Alpha-Lite 演化策略拒绝该动作: ' + decision.reasonCodes.join(', '));
+  }
+  return decision;
+}
+
+function withGovernance(result, decision) {
+  return { ...result, alphaLiteGovernance: decision };
 }
 
 function printHelp() {
@@ -54,7 +84,8 @@ propose 可选参数:
 try {
   let result;
   if (command === 'propose') {
-    result = createProposal({
+    const governance = alphaLiteEvolutionDecision('collect');
+    result = withGovernance(createProposal({
       stateRoot: optionalString('state-root'),
       cwd: optionalString('cwd'),
       proposalId: optionalString('proposal-id'),
@@ -72,11 +103,12 @@ try {
       rollbackPlan: required('rollback-plan'),
       compatibilityReason: optionalString('compatibility-reason'),
       reportRoot: optionalString('report-root')
-    });
+    }), governance);
   } else if (command === 'list') {
     result = listProposals({ stateRoot: optionalString('state-root') });
   } else if (command === 'evaluate') {
-    result = evaluateProposal({
+    const governance = alphaLiteEvolutionDecision('evaluate');
+    result = withGovernance(evaluateProposal({
       stateRoot: optionalString('state-root'),
       proposalId: required('proposal-id'),
       input: optionalString('input'),
@@ -86,9 +118,22 @@ try {
       compatibilityReason: optionalString('compatibility-reason'),
       experimentId: optionalString('experiment-id'),
       reportRoot: optionalString('report-root')
-    });
+    }), governance);
   } else if (command === 'promote') {
-    result = promoteProposal({
+    const proposal = showProposal({
+      stateRoot: optionalString('state-root'),
+      proposalId: required('proposal-id')
+    }).proposal;
+    const existingWillFailClosed = proposal.status !== 'accepted'
+      || proposal.decision?.verdict !== 'promote'
+      || proposal.risk === 'high'
+      || (proposal.evidencePolicy?.evidenceClass === 'mechanical-test'
+        && optionalString('compatibility-reason') !== 'test');
+    const governance = alphaLiteEvolutionDecision('promote', {
+      promotionAuthorized: Boolean(args.confirm && args['confirm-repository']),
+      deferDenied: existingWillFailClosed
+    });
+    result = withGovernance(promoteProposal({
       stateRoot: optionalString('state-root'),
       proposalId: required('proposal-id'),
       candidateRef: optionalString('candidate-ref'),
@@ -98,16 +143,24 @@ try {
       compatibilityReason: optionalString('compatibility-reason'),
       checkTimeout: optionalString('check-timeout'),
       reportRoot: optionalString('report-root')
-    });
+    }), governance);
   } else if (command === 'reject') {
-    result = rejectProposal({
+    const governance = alphaLiteEvolutionDecision('reject');
+    result = withGovernance(rejectProposal({
       stateRoot: optionalString('state-root'),
       proposalId: required('proposal-id'),
       reason: required('reason'),
       reportRoot: optionalString('report-root')
-    });
+    }), governance);
   } else if (command === 'rollback') {
-    result = rollbackProposal({
+    const proposal = showProposal({
+      stateRoot: optionalString('state-root'),
+      proposalId: required('proposal-id')
+    }).proposal;
+    const governance = alphaLiteEvolutionDecision('rollback', {
+      targetWasPromoted: proposal.status === 'promoted'
+    });
+    result = withGovernance(rollbackProposal({
       stateRoot: optionalString('state-root'),
       proposalId: required('proposal-id'),
       repositoryRoot: optionalString('repository-root'),
@@ -117,7 +170,7 @@ try {
       reason: optionalString('reason'),
       checkTimeout: optionalString('check-timeout'),
       reportRoot: optionalString('report-root')
-    });
+    }), governance);
   } else if (command === 'report') {
     result = rebuildEvolutionReports({
       stateRoot: optionalString('state-root'),

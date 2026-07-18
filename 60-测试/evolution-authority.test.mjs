@@ -333,6 +333,23 @@ test('formal evolution uses RootTask samples, immutable artifacts and fresh evid
   ]);
   assert.equal(relabeledFormal.status, 1);
   assert.match(relabeledFormal.stderr, /正式提案不能.*mechanical-test/);
+  const formalProposalPath = path.join(
+    stateRoot,
+    'evolution',
+    'proposals',
+    formalProposal.proposalId + '.json'
+  );
+  const otherwisePromotableFormal = JSON.parse(fs.readFileSync(formalProposalPath, 'utf8'));
+  otherwisePromotableFormal.status = 'accepted';
+  otherwisePromotableFormal.decision = { verdict: 'promote' };
+  fs.writeFileSync(formalProposalPath, JSON.stringify(otherwisePromotableFormal, null, 2) + '\n');
+  const alphaFormalPromotion = runScript('manage-evolution.mjs', [
+    'promote', '--state-root', stateRoot, '--proposal-id', formalProposal.proposalId,
+    '--repository-root', repository.repository, '--confirm-repository', '--confirm'
+  ]);
+  assert.equal(alphaFormalPromotion.status, 1);
+  assert.match(alphaFormalPromotion.stderr,
+    /alpha-formal-promotion-frozen.*independent-unfreeze-required/);
   const proposal = createProposal(
     stateRoot,
     repository.repository,

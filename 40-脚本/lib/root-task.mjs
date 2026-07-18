@@ -39,7 +39,14 @@ const SOURCE_REFERENCE_PATTERN = /^[a-z0-9][a-z0-9._:/#-]{0,255}$/i;
 const SERVICE_SCOPE_VERSION_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled']);
 const ACCEPTANCE_DECISIONS = new Set(['passed', 'rejected']);
+const ACCEPTANCE_CRITERIA_SOURCES = new Set([
+  'user_defined',
+  'ai_extracted',
+  'human_confirmed'
+]);
 const BUDGET_SOURCES = new Set(['user-agreed', 'cohort-baseline']);
+const ALPHA_LITE_TIERS = new Set(['T1', 'T2', 'T3']);
+const ALPHA_LITE_CHECK_PROFILES = new Set(['fast', 'standard', 'full', 'release']);
 const SCOPE_CHANGE_KINDS = new Set(['non-material', 'material']);
 const RISK_STATUSES = new Set([
   'none',
@@ -138,6 +145,33 @@ function normalizeBudgetSource(value) {
     throw new Error('RootTask 首次预算来源必须是 user-agreed 或 cohort-baseline');
   }
   return value;
+}
+
+function normalizeAlphaLiteBaseline(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || !ALPHA_LITE_TIERS.has(value.workflowTier)
+    || value.policyId !== 'alpha-lite-v1'
+    || !ACCEPTANCE_CRITERIA_SOURCES.has(value.acceptanceCriteriaSource)
+    || !ALPHA_LITE_CHECK_PROFILES.has(value.checkProfile)
+    || (value.changeKind !== null && value.changeKind !== undefined
+      && (typeof value.changeKind !== 'string' || !value.changeKind.trim()))
+    || !Array.isArray(value.reasonCodes)
+    || value.reasonCodes.some((item) => typeof item !== 'string' || !item.trim())) {
+    throw new Error('RootTask Alpha-Lite 可执行基线字段无效');
+  }
+  const reasonCodes = [...new Set(value.reasonCodes.map((item) => item.trim()))].sort();
+  return {
+    schemaVersion: 1,
+    workflowTier: value.workflowTier,
+    policyId: value.policyId,
+    acceptanceCriteriaSource: value.acceptanceCriteriaSource,
+    changeKind: value.changeKind?.trim() ?? null,
+    checkProfile: value.checkProfile,
+    reasonCodes
+  };
 }
 
 function normalizeDeliveryArtifact(value) {
@@ -331,7 +365,8 @@ function rootTaskFromEvents(events) {
         acceptanceCriteriaHash: normalizeContentHash(event.data?.acceptanceCriteriaHash),
         evidenceReference: normalizeSourceReference(event.data?.evidenceReference),
         budgetMs: normalizeBudgetMs(event.data?.budgetMs),
-        budgetSource: normalizeBudgetSource(event.data?.budgetSource)
+        budgetSource: normalizeBudgetSource(event.data?.budgetSource),
+        alphaLite: normalizeAlphaLiteBaseline(event.data?.alphaLite)
       };
       scopeVersions.push({
         eventId: event.eventId,
@@ -574,9 +609,26 @@ function rootTaskFromEvents(events) {
     contentHash,
     versions,
     metricContractBound: v1MetricBinding,
+    workflowTier: executableBaseline?.alphaLite?.workflowTier ?? null,
+    policyId: executableBaseline?.alphaLite?.policyId ?? null,
+    acceptanceCriteriaSource:
+      executableBaseline?.alphaLite?.acceptanceCriteriaSource ?? null,
+    alphaLite: executableBaseline?.alphaLite ? {
+      schemaVersion: 1,
+      tier: executableBaseline.alphaLite.workflowTier,
+      workflowTier: executableBaseline.alphaLite.workflowTier,
+      policyId: executableBaseline.alphaLite.policyId,
+      changeKind: executableBaseline.alphaLite.changeKind,
+      checkProfile: executableBaseline.alphaLite.checkProfile,
+      reasonCodes: executableBaseline.alphaLite.reasonCodes
+    } : null,
     executableBaselineAt: executableBaseline?.executableBaselineAt ?? null,
     executionBaseline: executableBaseline ? {
       ...executableBaseline,
+      workflowTier: executableBaseline.alphaLite?.workflowTier ?? null,
+      policyId: executableBaseline.alphaLite?.policyId ?? null,
+      acceptanceCriteriaSource:
+        executableBaseline.alphaLite?.acceptanceCriteriaSource ?? null,
       scope: {
         currentVersion: scopeVersions.at(-1).version,
         status: scopeVersions.at(-1).changeKind === 'material' ? 'superseded' : 'active',
@@ -751,7 +803,8 @@ export function freezeExecutableBaseline(options = {}) {
     acceptanceCriteriaHash: normalizeContentHash(options.acceptanceCriteriaHash),
     budgetMs: normalizeBudgetMs(options.budgetMs),
     budgetSource: normalizeBudgetSource(options.budgetSource),
-    evidenceReference: normalizeSourceReference(options.evidenceReference)
+    evidenceReference: normalizeSourceReference(options.evidenceReference),
+    alphaLite: normalizeAlphaLiteBaseline(options.alphaLite)
   };
   const current = readRootTask({ stateRoot, rootTaskId });
   if (current.rootTask.executionBaseline) {
@@ -762,7 +815,8 @@ export function freezeExecutableBaseline(options = {}) {
       acceptanceCriteriaHash: baseline.acceptanceCriteriaHash,
       budgetMs: baseline.budget.firstFrozenMs,
       budgetSource: baseline.budget.source,
-      evidenceReference: baseline.evidenceReference
+      evidenceReference: baseline.evidenceReference,
+      alphaLite: baseline.alphaLite ?? null
     };
     if (JSON.stringify(existing) !== JSON.stringify(data)) {
       throw new Error('RootTask 可执行基线和首次预算已经冻结，不能重置');

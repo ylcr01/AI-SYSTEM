@@ -1,9 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  classifyAlphaLiteTask,
+  loadAlphaLitePolicy
+} from './alpha-lite-policy.mjs';
+import { selectAlphaLiteContext } from './alpha-lite-governance.mjs';
 import { resolveAuthorityBaseline } from './authority-baseline.mjs';
 import { validateManifestRoutes } from './check-plan.mjs';
 import { publicContext, resolveContext, SYSTEM_ROOT, VALID_ROLES } from './registry.mjs';
 import { inferRoleFromContext, selectSkills } from './routing.mjs';
+
+const ALPHA_LITE_POLICY_PATH = path.join(SYSTEM_ROOT, '10-注册表', 'alpha-lite-policy.json');
 
 function pathContains(parentPath, childPath) {
   const relative = path.relative(parentPath, childPath);
@@ -95,35 +102,84 @@ export function buildContext(options = {}) {
     systemArea: options.systemArea,
     authorityChange: options.authorityChange
   });
-  const filesToRead = [
-    existingFile(context.projectPath, context.project?.entrypoints?.agents),
-    existingFile(context.modulePath ?? context.gitRoot, 'AGENTS.md'),
-    existingFile(context.templatePath, context.template?.entrypoints?.agents),
-    authorityBaseline?.path,
-    ...routedKnowledgeFiles(
-      context.modulePath ?? context.gitRoot,
-      '.ai/manifest.json',
-      '.ai',
-      options.intent
-    ),
-    ...routedKnowledgeFiles(
-      context.templatePath,
-      context.template?.knowledge?.manifest,
-      context.template?.knowledge?.root,
-      options.intent
-    )
+  const projectAgents = existingFile(context.projectPath, context.project?.entrypoints?.agents);
+  const moduleAgents = existingFile(context.modulePath ?? context.gitRoot, 'AGENTS.md');
+  const templateAgents = existingFile(context.templatePath, context.template?.entrypoints?.agents);
+  const projectKnowledge = routedKnowledgeFiles(
+    context.modulePath ?? context.gitRoot,
+    '.ai/manifest.json',
+    '.ai',
+    options.intent
+  );
+  const templateKnowledge = routedKnowledgeFiles(
+    context.templatePath,
+    context.template?.knowledge?.manifest,
+    context.template?.knowledge?.root,
+    options.intent
+  );
+  const contextCandidates = [
+    projectAgents && { kind: 'project-rule', reference: projectAgents },
+    moduleAgents && {
+      kind: path.resolve(moduleAgents) === path.resolve(context.gitRoot, 'AGENTS.md')
+        ? 'root-agents'
+        : 'project-rule',
+      reference: moduleAgents
+    },
+    templateAgents && { kind: 'template-rule', reference: templateAgents, relevant: true },
+    authorityBaseline?.path && { kind: 'project-rule', reference: authorityBaseline.path },
+    ...projectKnowledge.map((reference) => ({
+      kind: 'project-fact',
+      reference,
+      relevant: true
+    })),
+    ...templateKnowledge.map((reference) => ({
+      kind: 'template-fact',
+      reference,
+      relevant: true
+    })),
+    ...skills.map((skill) => ({
+      kind: 'skill',
+      reference: path.join(SYSTEM_ROOT, skill.path),
+      skillId: skill.name,
+      skillCategory: skill.name === 'knowledge' ? 'knowledge-governance' : '',
+      matched: true
+    }))
   ].filter(Boolean);
+  const contextSelection = selectAlphaLiteContext({
+    candidates: contextCandidates,
+    knowledgeOperation: options.knowledgeOperation ?? 'none',
+    currentFingerprint: options.currentFingerprint,
+    previousFingerprint: options.previousFingerprint,
+    confidence: 'actual'
+  });
+  const selectedSkillIds = new Set(contextSelection.selectedSkills);
+  const selectedSkills = skills.filter((skill) => selectedSkillIds.has(skill.name));
+  const filesToRead = contextSelection.include
+    .filter((item) => item.kind !== 'skill')
+    .map((item) => item.reference)
+    .filter((filePath) => fs.existsSync(filePath));
+  const alphaLitePolicy = loadAlphaLitePolicy(ALPHA_LITE_POLICY_PATH);
+  const classification = classifyAlphaLiteTask(options.alphaLiteInput ?? {
+    writeTask: false,
+    repositoryFactsRequired: true
+  }, alphaLitePolicy);
 
   return {
     context: publicContext(context),
     intent: options.intent ?? '',
     role,
     authorityBaseline,
-    skills: skills.map((skill) => ({
+    skills: selectedSkills.map((skill) => ({
       ...skill,
       absolutePath: path.join(SYSTEM_ROOT, skill.path)
     })),
     filesToRead: [...new Set(filesToRead)],
+    alphaLite: {
+      policyId: alphaLitePolicy.policyId,
+      mode: alphaLitePolicy.mode,
+      classification,
+      contextSelection
+    },
     next: [
       '读取 filesToRead 中存在的入口',
       '检查目标代码、直接调用方、配置和测试',

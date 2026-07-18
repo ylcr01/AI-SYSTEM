@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from './lib/args.mjs';
+import {
+  alphaLiteBudgetForTier,
+  loadAlphaLitePolicy
+} from './lib/alpha-lite-policy.mjs';
 import {
   adjustTimeBudget,
   createRootTask,
@@ -38,6 +43,12 @@ import {
 
 const args = parseArgs(process.argv.slice(2));
 const command = args._[0];
+const ALPHA_LITE_POLICY_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '10-注册表',
+  'alpha-lite-policy.json'
+);
 
 function optionalString(name) {
   const value = args[name];
@@ -76,6 +87,42 @@ function required(name) {
     throw new Error('缺少参数 --' + name);
   }
   return value;
+}
+
+function alphaLiteBaselineOptions() {
+  const workflowTier = optionalString('workflow-tier');
+  if (workflowTier === null) {
+    return null;
+  }
+  const acceptanceCriteriaSource = required('acceptance-criteria-source');
+  const policy = loadAlphaLitePolicy(ALPHA_LITE_POLICY_PATH);
+  const budgetMs = alphaLiteBudgetForTier(workflowTier, policy);
+  const explicitBudget = optionalNumber('budget-ms');
+  const explicitSource = optionalString('budget-source');
+  const explicitEvidence = optionalString('evidence-ref');
+  if ((explicitBudget !== null && explicitBudget !== budgetMs)
+    || (explicitSource !== null && explicitSource !== policy.budgetAuthority.source)
+    || (explicitEvidence !== null
+      && explicitEvidence !== policy.budgetAuthority.evidenceReference)) {
+    throw new Error('Alpha-Lite 预算参数与当前预授权策略不一致');
+  }
+  return {
+    budgetMs,
+    budgetSource: policy.budgetAuthority.source,
+    evidenceReference: policy.budgetAuthority.evidenceReference,
+    alphaLite: {
+      schemaVersion: 1,
+      workflowTier,
+      policyId: policy.policyId,
+      acceptanceCriteriaSource,
+      changeKind: optionalString('change-kind'),
+      checkProfile: workflowTier === 'T1'
+        ? 'fast'
+        : workflowTier === 'T2' ? 'standard' : 'full',
+      reasonCodes: (optionalString('classification-reasons') ?? 'preauthorized-policy-tier')
+        .split(',').map((item) => item.trim()).filter(Boolean)
+    }
+  };
 }
 
 const FORBIDDEN_EVIDENCE_KEYS = new Set([
@@ -172,6 +219,7 @@ function printHelp() {
   node ./40-脚本/task-lifecycle.mjs root-create --intent <summary> --source-ref <ref> --content-hash <sha256>
   node ./40-脚本/task-lifecycle.mjs root-show --root-task-id <id>
   node ./40-脚本/task-lifecycle.mjs baseline-freeze --root-task-id <id> --scope-hash <sha256> --acceptance-hash <sha256> --budget-ms <integer> --budget-source user-agreed|cohort-baseline --evidence-ref <ref>
+  node ./40-脚本/task-lifecycle.mjs baseline-freeze --root-task-id <id> --scope-hash <sha256> --acceptance-hash <sha256> --workflow-tier T1|T2|T3 --acceptance-criteria-source user_defined|ai_extracted|human_confirmed [--change-kind <kind>]
   node ./40-脚本/task-lifecycle.mjs scope-change --root-task-id <id> --scope-hash <sha256> --change-kind non-material|material --evidence-ref <ref> [--successor-root-task-id <id>]
   node ./40-脚本/task-lifecycle.mjs budget-adjust --root-task-id <id> --budget-ms <integer> --confirmation-ref <ref>
   node ./40-脚本/task-lifecycle.mjs risk-record --root-task-id <id> --risk-hash <sha256> --risk-status none|within-preauthorized|user-accepted|unresolved --evidence-ref <ref> [--acceptance-ref <ref>]
@@ -211,6 +259,8 @@ finish 参数:
   --first-pass true|false
   --rework <count>
   --user-corrections <count>
+  --human-interventions <count>
+  --failure-reason <short-redacted-reason>
   --knowledge-decision none|pending|candidate|validated|promoted
   --knowledge-scope project|template|universal
   --knowledge-evidence-file <json-array>
@@ -298,14 +348,16 @@ try {
       rootTaskId: required('root-task-id')
     });
   } else if (command === 'baseline-freeze') {
+    const alphaLite = alphaLiteBaselineOptions();
     result = freezeExecutableBaseline({
       stateRoot: optionalString('state-root'),
       rootTaskId: required('root-task-id'),
       scopeHash: required('scope-hash'),
       acceptanceCriteriaHash: required('acceptance-hash'),
-      budgetMs: optionalNumber('budget-ms'),
-      budgetSource: required('budget-source'),
-      evidenceReference: required('evidence-ref')
+      budgetMs: alphaLite?.budgetMs ?? optionalNumber('budget-ms'),
+      budgetSource: alphaLite?.budgetSource ?? required('budget-source'),
+      evidenceReference: alphaLite?.evidenceReference ?? required('evidence-ref'),
+      alphaLite: alphaLite?.alphaLite ?? null
     });
   } else if (command === 'scope-change') {
     result = recordScopeChange({
@@ -432,6 +484,8 @@ try {
       firstPass: optionalBoolean('first-pass'),
       reworkCount: optionalNumber('rework'),
       userCorrections: optionalNumber('user-corrections'),
+      humanInterventionCount: optionalNumber('human-interventions'),
+      failureReason: optionalString('failure-reason'),
       knowledgeDecision: optionalString('knowledge-decision'),
       knowledgeScope: optionalString('knowledge-scope'),
       knowledgeEvidence: optionalJsonArrayFile('knowledge-evidence-file'),

@@ -47,6 +47,40 @@
       ]
     },
     {
+      "name": "alpha-lite-policy-tests",
+      "command": "node",
+      "args": [
+        "--test",
+        "60-测试/alpha-lite-policy.test.mjs",
+        "60-测试/alpha-lite-observation.test.mjs",
+        "60-测试/alpha-lite-check-policy.test.mjs",
+        "60-测试/alpha-lite-governance.test.mjs"
+      ],
+      "profiles": [
+        "standard"
+      ],
+      "sideEffect": "none",
+      "required": false,
+      "impacts": [
+        "10-注册表/alpha-lite-policy.json",
+        "40-脚本/build-context.mjs",
+        "40-脚本/task-lifecycle.mjs",
+        "40-脚本/manage-evolution.mjs",
+        "40-脚本/lib/alpha-lite-policy.mjs",
+        "40-脚本/lib/alpha-lite-observation.mjs",
+        "40-脚本/lib/alpha-lite-check-policy.mjs",
+        "40-脚本/lib/alpha-lite-governance.mjs",
+        "40-脚本/lib/context-builder.mjs",
+        "40-脚本/lib/root-task.mjs",
+        "40-脚本/lib/task-run.mjs",
+        "40-脚本/lib/metric-report.mjs",
+        "60-测试/alpha-lite-policy.test.mjs",
+        "60-测试/alpha-lite-observation.test.mjs",
+        "60-测试/alpha-lite-check-policy.test.mjs",
+        "60-测试/alpha-lite-governance.test.mjs"
+      ]
+    },
+    {
       "name": "observability-tests",
       "command": "node",
       "args": [

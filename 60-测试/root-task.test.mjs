@@ -510,6 +510,143 @@ test('executable baseline freezes first budget and versions later scope changes'
   assert.match(postSupersession.stderr, /不能继续调整预算/);
 });
 
+test('Alpha-Lite baseline uses preauthorized budgets and gate can only upgrade tier', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-alpha-baseline-'));
+  const expected = {
+    T1: { budgetMs: 1200000, profile: 'fast' },
+    T2: { budgetMs: 7200000, profile: 'standard' },
+    T3: { budgetMs: 28800000, profile: 'full' }
+  };
+  for (const [tier, values] of Object.entries(expected)) {
+    const rootTaskId = 'root-alpha-' + tier.toLowerCase();
+    createRoot(stateRoot, rootTaskId);
+    const frozen = run([
+      'baseline-freeze', '--state-root', stateRoot,
+      '--root-task-id', rootTaskId,
+      '--scope-hash', hash('scope-' + tier),
+      '--acceptance-hash', hash('acceptance-' + tier),
+      '--workflow-tier', tier,
+      '--acceptance-criteria-source', 'ai_extracted',
+      '--change-kind', tier === 'T1' ? 'documentation' : 'feature'
+    ]);
+    assert.equal(frozen.status, 0, frozen.stderr);
+    const root = JSON.parse(frozen.stdout).rootTask;
+    assert.equal(root.workflowTier, tier);
+    assert.equal(root.policyId, 'alpha-lite-v1');
+    assert.equal(root.acceptanceCriteriaSource, 'ai_extracted');
+    assert.equal(root.executionBaseline.budget.firstFrozenMs, values.budgetMs);
+    assert.equal(root.executionBaseline.budget.source, 'user-agreed');
+    assert.equal(root.executionBaseline.evidenceReference,
+      'user:alpha-lite-plan-approved-2026-07-19');
+    assert.equal(root.alphaLite.checkProfile, values.profile);
+  }
+
+  const conflictingBudget = run([
+    'baseline-freeze', '--state-root', stateRoot,
+    '--root-task-id', 'root-alpha-t2',
+    '--scope-hash', hash('scope-T2'),
+    '--acceptance-hash', hash('acceptance-T2'),
+    '--workflow-tier', 'T2',
+    '--acceptance-criteria-source', 'ai_extracted',
+    '--budget-ms', '1'
+  ]);
+  assert.equal(conflictingBudget.status, 1);
+  assert.match(conflictingBudget.stderr, /预授权策略不一致/);
+
+  const started = run([
+    'legacy-start', '--compatibility-reason', 'test', '--state-root', stateRoot,
+    '--cwd', SYSTEM_ROOT,
+    '--task-id', 'task-alpha-upgrade', '--root-task-id', 'root-alpha-t1',
+    '--intent', '验证 Alpha-Lite gate 升级'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  const initialTask = JSON.parse(started.stdout).task;
+  assert.equal(initialTask.workflowTier, 'T1');
+  assert.equal(initialTask.alphaLite.classificationHistory.length, 1);
+  const gateFile = path.join(stateRoot, 'alpha-upgrade-gate.json');
+  fs.writeFileSync(gateFile, JSON.stringify({
+    context: {
+      goal: '验证高风险信号升级',
+      scope: ['临时测试'],
+      behaviorChanges: ['权限风险'],
+      targetFiles: ['60-测试/root-task.test.mjs']
+    },
+    signals: [{
+      code: 'permission-discovered',
+      kind: 'high-risk',
+      source: 'project',
+      evidenceRef: 'test:permission-risk'
+    }],
+    assumptions: [],
+    questions: [{
+      id: 'risk',
+      question: '是否接受升级后的风险？',
+      recommendation: '只验证升级事件',
+      impact: '不执行仓库修改'
+    }]
+  }));
+  const gated = run([
+    'gate', '--state-root', stateRoot,
+    '--task-id', initialTask.taskId, '--gate-file', gateFile
+  ]);
+  assert.equal(gated.status, 0, gated.stderr);
+  const upgradedTask = JSON.parse(gated.stdout).task;
+  assert.equal(upgradedTask.workflowTier, 'T3');
+  assert.equal(upgradedTask.alphaLite.initialWorkflowTier, 'T1');
+  assert.deepEqual(upgradedTask.alphaLite.classificationHistory.map((item) => item.tier), [
+    'T1',
+    'T3'
+  ]);
+  assert.equal(upgradedTask.alphaLite.classificationHistory[1].decisionContextHash,
+    upgradedTask.decisionGate.decisionContextHash);
+  const stableGateFile = path.join(stateRoot, 'alpha-stable-gate.json');
+  fs.writeFileSync(stableGateFile, JSON.stringify({
+    context: {
+      goal: '验证后续低风险信号不会降级',
+      scope: ['临时测试'],
+      behaviorChanges: [],
+      targetFiles: ['60-测试/root-task.test.mjs']
+    },
+    signals: [],
+    assumptions: [],
+    questions: []
+  }));
+  const stableGate = run([
+    'gate', '--state-root', stateRoot,
+    '--task-id', initialTask.taskId, '--gate-file', stableGateFile
+  ]);
+  assert.equal(stableGate.status, 0, stableGate.stderr);
+  const stableTask = JSON.parse(stableGate.stdout).task;
+  assert.equal(stableTask.workflowTier, 'T3');
+  assert.equal(stableTask.decisionGate.decision, 'proceed');
+  assert.equal(stableTask.decisionGate.resolution, null);
+  assert.deepEqual(stableTask.alphaLite.classificationHistory.map((item) => item.tier), [
+    'T1',
+    'T3'
+  ]);
+  const shown = run([
+    'show', '--state-root', stateRoot, '--task-id', initialTask.taskId
+  ]);
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.equal(JSON.parse(shown.stdout).task.workflowTier, 'T3');
+  const finished = run([
+    'finish', '--state-root', stateRoot, '--task-id', initialTask.taskId,
+    '--status', 'failed', '--human-interventions', '2',
+    '--failure-reason', 'test-fixture-dependency-unavailable',
+    '--knowledge-decision', 'none'
+  ]);
+  assert.equal(finished.status, 0, finished.stderr);
+  const finishedTask = JSON.parse(finished.stdout).task;
+  assert.deepEqual(finishedTask.outcome.humanInterventionCount, {
+    value: 2,
+    confidence: 'reported'
+  });
+  assert.deepEqual(finishedTask.outcome.failureReason, {
+    value: 'test-fixture-dependency-unavailable',
+    confidence: 'reported'
+  });
+});
+
 test('executable baseline cannot be frozen after a TaskRun is linked', () => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-root-late-baseline-'));
   const started = run([

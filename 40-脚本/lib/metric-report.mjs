@@ -1,5 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  buildAlphaLiteObservation,
+  summarizeObservedAlphaCohort
+} from './alpha-lite-observation.mjs';
 import { listRequests } from './request-intake.mjs';
 import { LEGACY_CONTRACT_VERSION, readRootTask } from './root-task.mjs';
 import { SYSTEM_ROOT } from './registry.mjs';
@@ -78,6 +82,55 @@ function readRoots(root) {
 function isV1(rootTask) {
   return rootTask.versions.metricContractVersion === METRIC_CONTRACT_VERSION
     && rootTask.versions.statisticalDefinitionVersion === METRIC_CONTRACT_VERSION;
+}
+
+function observedAlphaLite(roots, requests, rootState, requestIds, bounded) {
+  const requestsByRoot = new Map();
+  for (const request of requests) {
+    const current = requestsByRoot.get(request.rootTaskId);
+    if (!current || (current.deduplication?.status === 'duplicate'
+      && request.deduplication?.status === 'unique')) {
+      requestsByRoot.set(request.rootTaskId, request);
+    }
+  }
+  const observations = [];
+  for (const rootTask of roots) {
+    const request = requestsByRoot.get(rootTask.rootTaskId) ?? null;
+    if (bounded && (!request || !requestIds.has(request.requestId))) {
+      continue;
+    }
+    const taskRuns = [];
+    for (const taskId of rootTask.taskRunIds) {
+      try {
+        const task = readTaskRun({ stateRoot: rootState, taskId }).task;
+        const alphaLite = task.decisionGate?.alphaLite ?? task.alphaLite;
+        taskRuns.push(alphaLite && alphaLite !== task.alphaLite ? {
+          ...task,
+          tier: alphaLite.workflowTier,
+          workflowTier: alphaLite.workflowTier,
+          alphaLite
+        } : task);
+      } catch {
+        // Missing views are represented by the pure projection as an exclusion reason.
+      }
+    }
+    const effectiveTiers = [...new Set(taskRuns
+      .map((task) => task.alphaLite?.workflowTier)
+      .filter(Boolean))];
+    const effectiveTier = effectiveTiers.length === 1 ? effectiveTiers[0] : null;
+    const projectedRoot = effectiveTier ? {
+      ...rootTask,
+      tier: effectiveTier,
+      workflowTier: effectiveTier,
+      alphaLite: {
+        ...rootTask.alphaLite,
+        tier: effectiveTier,
+        workflowTier: effectiveTier
+      }
+    } : rootTask;
+    observations.push(buildAlphaLiteObservation({ request, rootTask: projectedRoot, taskRuns }));
+  }
+  return summarizeObservedAlphaCohort(observations);
 }
 
 function evaluateNorthStar(root, request, rootState) {
@@ -352,6 +405,13 @@ export function buildMetricReport(options = {}) {
   ));
   const cohortAnomalies = [...periodAnomalies, ...cohortGlobalAnomalies];
   const knownAnomalies = [...globalStateAnomalies, ...periodAnomalies];
+  const alphaLiteSummary = observedAlphaLite(
+    roots,
+    allRequests,
+    root,
+    requestIds,
+    hasPeriodBoundary
+  );
 
   const observedNorthStar = {
     name: '已记录 cohort 的时间预算内首次验收通过率',
@@ -402,6 +462,7 @@ export function buildMetricReport(options = {}) {
       anomalies: cohortAnomalies,
       samples: evaluations
     },
+    observedAlphaLite: alphaLiteSummary,
     coverage: {
       ...coverage,
       recordedOutsideRequests: outside,

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildContext } from './context-builder.mjs';
+import { selectAlphaLiteCheckPolicy } from './alpha-lite-check-policy.mjs';
 import { authorityBaselineSnapshot, isAuthorityProtectionPath } from './authority-baseline.mjs';
 import {
   assertDecisionGateAllowsCompletion,
@@ -51,6 +52,12 @@ const LEGACY_COMPATIBILITY_REASONS = new Set([
   'historical-import',
   'state-repair',
   'test'
+]);
+const PROFILE_RANK = new Map([
+  ['fast', 1],
+  ['standard', 2],
+  ['full', 3],
+  ['release', 4]
 ]);
 
 export function measurement(value = null, confidence = 'unavailable') {
@@ -609,6 +616,175 @@ function derivedTaskType(context) {
   return context.role ?? context.skills[0]?.name ?? null;
 }
 
+function alphaLiteContextInput(rootTask) {
+  const alphaLite = rootTask?.alphaLite;
+  if (!alphaLite?.workflowTier) {
+    return undefined;
+  }
+  const tier = alphaLite.workflowTier;
+  return {
+    writeTask: true,
+    changeKind: alphaLite.changeKind ?? (tier === 'T1' ? 'localized-maintenance' : 'feature'),
+    scopeClear: true,
+    riskKnown: true,
+    lowRisk: tier === 'T1',
+    reversible: true,
+    externalSideEffects: false,
+    checksCanCover: true,
+    estimatedFiles: tier === 'T1' ? 5 : null,
+    estimatedDiffLines: tier === 'T1' ? 150 : null,
+    highRiskSignals: tier === 'T3' ? ['full-verification-requested'] : []
+  };
+}
+
+function alphaLiteTaskState(rootTask, recordedAt) {
+  const baseline = rootTask?.alphaLite;
+  if (!baseline?.workflowTier) {
+    return null;
+  }
+  const classification = {
+    tier: baseline.workflowTier,
+    reasonCodes: baseline.reasonCodes,
+    decisionContextHash: null,
+    recordedAt
+  };
+  return {
+    schemaVersion: 1,
+    tier: baseline.workflowTier,
+    workflowTier: baseline.workflowTier,
+    initialWorkflowTier: baseline.workflowTier,
+    policyId: baseline.policyId,
+    changeKind: baseline.changeKind,
+    checkProfile: baseline.checkProfile,
+    classificationHistory: [classification]
+  };
+}
+
+function alphaLiteUpgrade(task, gate) {
+  const alphaLite = gate.alphaLite ?? task.alphaLite;
+  if (!alphaLite || alphaLite.workflowTier === 'T3') {
+    return false;
+  }
+  const upgradeKinds = new Set([
+    'authorization-gap',
+    'high-risk',
+    'irreversible',
+    'material-uncertainty',
+    'missing-precondition',
+    'safety-blocker'
+  ]);
+  const reasonCodes = gate.signals
+    .filter((signal) => upgradeKinds.has(signal.kind))
+    .map((signal) => signal.code);
+  if (reasonCodes.length === 0) {
+    return false;
+  }
+  const previousTier = alphaLite.workflowTier;
+  gate.alphaLite = {
+    ...alphaLite,
+    tier: 'T3',
+    workflowTier: 'T3',
+    checkProfile: 'full',
+    classificationHistory: [
+      ...alphaLite.classificationHistory,
+      {
+        tier: 'T3',
+        previousTier,
+        reasonCodes: [...new Set(reasonCodes)].sort(),
+        decisionContextHash: gate.decisionContextHash,
+        recordedAt: gate.assessedAt
+      }
+    ]
+  };
+  return true;
+}
+
+function effectiveAlphaLite(task) {
+  return task.decisionGate?.alphaLite ?? task.alphaLite ?? null;
+}
+
+function projectedAlphaLiteTask(task) {
+  const alphaLite = effectiveAlphaLite(task);
+  if (!alphaLite || alphaLite === task.alphaLite) {
+    return task;
+  }
+  return {
+    ...task,
+    workflowTier: alphaLite.workflowTier,
+    policyId: alphaLite.policyId,
+    classification: {
+      ...task.classification,
+      tier: measurement(alphaLite.workflowTier, 'derived')
+    },
+    alphaLite
+  };
+}
+
+function higherProfile(left, right) {
+  if (!left) {
+    return right;
+  }
+  if (!right) {
+    return left;
+  }
+  if (!PROFILE_RANK.has(left) || !PROFILE_RANK.has(right)) {
+    return left;
+  }
+  return PROFILE_RANK.get(left) >= PROFILE_RANK.get(right) ? left : right;
+}
+
+function alphaLiteFinalCheck(task, options) {
+  const alphaLite = effectiveAlphaLite(task);
+  if (!alphaLite?.workflowTier) {
+    return { checkProfile: options.checkProfile, decision: null };
+  }
+  const changeKinds = ['documentation', 'localized-maintenance'].includes(
+    alphaLite.changeKind
+  )
+    ? [alphaLite.changeKind === 'documentation' ? 'documentation' : 'runtime-code']
+    : ['runtime-code'];
+  const riskSignals = (task.decisionGate?.signals ?? [])
+    .filter((signal) => ['high-risk', 'irreversible', 'authorization-gap', 'safety-blocker']
+      .includes(signal.kind))
+    .map((signal) => signal.code);
+  const decision = selectAlphaLiteCheckPolicy({
+    tier: alphaLite.workflowTier,
+    phase: 'final',
+    changeKinds,
+    riskSignals,
+    unknownImpacts: (task.decisionGate.context?.targetFiles?.length ?? 0) === 0,
+    sharedFiles: task.context?.authorityBaseline ? task.decisionGate.context?.targetFiles : false,
+    releaseRequested: options.checkProfile === 'release'
+      || alphaLite.checkProfile === 'release'
+  });
+  return {
+    checkProfile: higherProfile(options.checkProfile, decision.effectiveProfile),
+    decision
+  };
+}
+
+function failureReasonMeasurement(value, status) {
+  if (value === null || value === undefined || value === '') {
+    return measurement();
+  }
+  const reason = String(value).trim();
+  if (status === 'completed' || !reason || reason.length > 500 || /[\r\n]/.test(reason)
+    || /(?:password|token|secret|api[_-]?key)\s*[:=]/i.test(reason)) {
+    throw new Error('failure-reason 只能用于非 completed 状态的简短脱敏原因');
+  }
+  return measurement(reason, 'reported');
+}
+
+function countMeasurement(value, name) {
+  if (value === null || value === undefined) {
+    return measurement();
+  }
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(name + ' 必须是非负安全整数');
+  }
+  return measurement(value, 'reported');
+}
+
 function readChecks(options, task) {
   if (options.checksFile) {
     const result = JSON.parse(fs.readFileSync(path.resolve(options.checksFile), 'utf8'));
@@ -980,7 +1156,8 @@ function startTaskLocked(options = {}) {
     intent: options.intent ?? '',
     cross: options.cross,
     systemArea: options.systemArea,
-    authorityChange: options.authorityChange
+    authorityChange: options.authorityChange,
+    alphaLiteInput: alphaLiteContextInput(rootTask)
   });
   const worktreeLease = legacyCompatibility === null
     ? acquireWorktreeLease({
@@ -1010,6 +1187,7 @@ function startTaskLocked(options = {}) {
       ...listFiles(path.join(SYSTEM_ROOT, '50-检查规则'))
     ];
     const now = new Date().toISOString();
+    const alphaLite = alphaLiteTaskState(rootTask, now);
     const evolution = evolutionActivation(
       stateRoot,
       options.proposalId ?? null,
@@ -1049,11 +1227,15 @@ function startTaskLocked(options = {}) {
       startedAt: now,
       finishedAt: null,
       intentSummary: options.intent ?? '',
+      workflowTier: alphaLite?.workflowTier ?? null,
+      policyId: alphaLite?.policyId ?? null,
       classification: {
         taskType: measurement(taskType, options.taskType ? 'reported' : 'derived'),
         risk: measurement(options.risk ?? null, options.risk ? 'reported' : 'unavailable'),
-        complexity: measurement(options.complexity ?? null, options.complexity ? 'reported' : 'unavailable')
+        complexity: measurement(options.complexity ?? null, options.complexity ? 'reported' : 'unavailable'),
+        tier: measurement(alphaLite?.workflowTier ?? null, alphaLite ? 'actual' : 'unavailable')
       },
+      alphaLite,
       evolution: {
         ...evolution
       },
@@ -1225,10 +1407,14 @@ export function gateTask(options = {}) {
     if (previousGate?.decisionContextHash === decisionGate.decisionContextHash) {
       decisionGate.resolution = previousGate.resolution ?? null;
     }
+    if (previousGate?.alphaLite) {
+      decisionGate.alphaLite = previousGate.alphaLite;
+    }
     task.schemaVersion = Math.max(Number(task.schemaVersion ?? 0), 3);
     task.decisionGate = decisionGate;
+    alphaLiteUpgrade(task, decisionGate);
     writeTask(filePath, task, 'decision-gate.evaluated', lock);
-    return { task, filePath, stateRoot };
+    return { task: projectedAlphaLiteTask(task), filePath, stateRoot };
   });
 }
 
@@ -1247,7 +1433,7 @@ export function confirmTask(options = {}) {
       note: options.note
     });
     writeTask(filePath, task, 'decision-gate.resolved', lock);
-    return { task, filePath, stateRoot };
+    return { task: projectedAlphaLiteTask(task), filePath, stateRoot };
   });
 }
 
@@ -1335,7 +1521,7 @@ function finishTaskLocked(options = {}) {
     });
     assertOutcomeProjectionContainsTask(task, stateRoot, options.taskRunLock, outcomeProjection);
     return {
-      task,
+      task: projectedAlphaLiteTask(task),
       filePath,
       stateRoot,
       outcomeAppended: outcomeProjection.addedTaskIds.includes(task.taskId),
@@ -1363,6 +1549,27 @@ function finishTaskLocked(options = {}) {
   if (status === 'completed' && formalV1 && !options.executeChecks) {
     throw new Error('正式 V1.0 completed TaskRun 必须由生命周期内部执行检查，请传入 --execute-checks 和 --check-profile');
   }
+  if (status === 'completed' && options.executeChecks && !options.checkProfile) {
+    const reportPath = appendFailedCheckAttempt(stateRoot, task, {
+      provenance: 'none',
+      profile: null,
+      failure: {
+        name: 'check-orchestration',
+        status: null,
+        durationMs: null,
+        kind: 'configuration-error'
+      }
+    });
+    throw new Error('--execute-checks 必须显式提供 --check-profile fast|standard|full|release'
+      + '；失败记录: ' + reportPath);
+  }
+  const alphaLiteCheck = alphaLiteFinalCheck(task, options);
+  const checkOptions = { ...options, checkProfile: alphaLiteCheck.checkProfile };
+  const humanInterventionCount = countMeasurement(
+    options.humanInterventionCount,
+    'human-interventions'
+  );
+  const failureReason = failureReasonMeasurement(options.failureReason, status);
 
   const beforeChecks = status === 'completed' ? captureWorktreeTree(task) : null;
   if (status === 'completed') {
@@ -1370,11 +1577,13 @@ function finishTaskLocked(options = {}) {
   }
   let checkExecution;
   try {
-    checkExecution = readChecks(options, task);
+    checkExecution = readChecks(checkOptions, task);
   } catch (error) {
     const reportPath = appendFailedCheckAttempt(stateRoot, task, {
-      provenance: options.executeChecks && options.checkProfile ? 'internal-execution' : 'none',
-      profile: options.checkProfile ?? null,
+      provenance: checkOptions.executeChecks && checkOptions.checkProfile
+        ? 'internal-execution'
+        : 'none',
+      profile: checkOptions.checkProfile ?? null,
       failure: {
         name: 'check-orchestration',
         status: null,
@@ -1396,7 +1605,7 @@ function finishTaskLocked(options = {}) {
     };
     const reportPath = appendFailedCheckAttempt(stateRoot, task, {
       provenance: checkProvenance,
-      profile: checks.profile ?? options.checkProfile ?? null,
+      profile: checks.profile ?? checkOptions.checkProfile ?? null,
       failure,
       checks
     });
@@ -1483,7 +1692,8 @@ function finishTaskLocked(options = {}) {
     checks: checksForStorage(checks),
     checkProvenance,
     checkSummary: checksSummary,
-    verificationSnapshot: verifiedSnapshot
+    verificationSnapshot: verifiedSnapshot,
+    alphaLiteCheckPolicy: alphaLiteCheck.decision
   };
   task.observability = {
     turnId: options.turnId ?? null,
@@ -1495,6 +1705,8 @@ function finishTaskLocked(options = {}) {
     firstPass,
     reworkCount,
     userCorrections,
+    humanInterventionCount,
+    failureReason,
     durationMs: duration
   };
   task.knowledge = {
@@ -1526,7 +1738,7 @@ function finishTaskLocked(options = {}) {
   });
   assertOutcomeProjectionContainsTask(task, stateRoot, options.taskRunLock, outcomeProjection);
   return {
-    task,
+    task: projectedAlphaLiteTask(task),
     filePath,
     stateRoot,
     outcomeAppended: outcomeProjection.addedTaskIds.includes(task.taskId),
@@ -1559,7 +1771,7 @@ export function showTask(options = {}) {
   }
   const stateRoot = path.resolve(options.stateRoot ?? path.join(SYSTEM_ROOT, '80-运行状态'));
   const filePath = taskPath(stateRoot, options.taskId);
-  return { task: readTask(filePath), filePath, stateRoot };
+  return { task: projectedAlphaLiteTask(readTask(filePath)), filePath, stateRoot };
 }
 
 function normalizeLeaseRecoveryEvidence(value) {

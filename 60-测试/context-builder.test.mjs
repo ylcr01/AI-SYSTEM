@@ -72,3 +72,52 @@ test('external work does not load the authoritative baseline', () => {
     /只适用于 AI 研发操作系统自身任务/
   );
 });
+
+test('context builder returns Alpha-Lite tiers without creating lifecycle state', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-alpha-context-state-'));
+  const before = fs.readdirSync(stateRoot);
+  const shared = {
+    scopeClear: true,
+    riskKnown: true,
+    reversible: true,
+    externalSideEffects: false,
+    checksCanCover: true,
+    highRiskSignals: []
+  };
+  const cases = [
+    [{ writeTask: false, repositoryFactsRequired: false }, 'T0', null, null],
+    [{ writeTask: false, repositoryFactsRequired: true }, 'T0R', null, null],
+    [{
+      writeTask: true,
+      changeKind: 'documentation',
+      lowRisk: true,
+      estimatedFiles: 1,
+      estimatedDiffLines: 10,
+      ...shared
+    }, 'T1', 'fast', 1200000],
+    [{ writeTask: true, changeKind: 'bug-fix', ...shared }, 'T2', 'standard', 7200000],
+    [{
+      writeTask: true,
+      changeKind: 'localized-maintenance',
+      lowRisk: true,
+      estimatedFiles: 1,
+      estimatedDiffLines: 1,
+      ...shared,
+      highRiskSignals: ['auth-or-authorization']
+    }, 'T3', 'full', 28800000]
+  ];
+
+  for (const [alphaLiteInput, tier, checkProfile, budgetMs] of cases) {
+    const result = buildContext({
+      cwd: SYSTEM_ROOT,
+      intent: 'Alpha-Lite 上下文分类',
+      systemArea: 'lifecycle',
+      alphaLiteInput
+    });
+    assert.equal(result.alphaLite.policyId, 'alpha-lite-v1');
+    assert.equal(result.alphaLite.classification.tier, tier);
+    assert.equal(result.alphaLite.classification.checkProfile, checkProfile);
+    assert.equal(result.alphaLite.classification.budgetMs, budgetMs);
+  }
+  assert.deepEqual(fs.readdirSync(stateRoot), before);
+});

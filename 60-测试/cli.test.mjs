@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,13 +33,14 @@ function runGitCommand(cwd, args) {
   return result.stdout.trim();
 }
 
-function recordProceedGate(stateRoot, taskId) {
+function recordProceedGate(stateRoot, taskId, targetFiles = []) {
   const gateFile = path.join(stateRoot, 'decision-gate.json');
   fs.writeFileSync(gateFile, JSON.stringify({
     context: {
       goal: '验证现有任务生命周期',
       scope: ['test-fixture'],
-      behaviorChanges: []
+      behaviorChanges: [],
+      targetFiles
     },
     signals: [],
     assumptions: [],
@@ -51,6 +53,97 @@ function recordProceedGate(stateRoot, taskId) {
     '--gate-file', gateFile
   ]);
   assert.equal(result.status, 0, result.stderr);
+}
+
+function hash(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function startFormalAlphaLiteTask(repositoryRoot, stateRoot, taskId) {
+  const received = run('task-lifecycle.mjs', [
+    'request-receive',
+    '--state-root', stateRoot,
+    '--intent', 'verify Alpha-Lite final check deduplication',
+    '--source-ref', 'test:alpha-lite-final-dedup',
+    '--content-hash', hash(taskId + ':request')
+  ]);
+  assert.equal(received.status, 0, received.stderr);
+  const request = JSON.parse(received.stdout);
+  const requestId = request.requestId ?? request.request?.requestId;
+  const rootTaskId = request.rootTaskId
+    ?? request.request?.rootTaskId
+    ?? request.events?.[0]?.data?.rootTaskId
+    ?? request.request?.events?.[0]?.data?.rootTaskId;
+  assert.ok(requestId);
+  assert.ok(rootTaskId);
+  const decided = run('task-lifecycle.mjs', [
+    'request-decide',
+    '--state-root', stateRoot,
+    '--request-id', requestId,
+    '--decision', 'accepted',
+    '--scope-decision', 'in-scope',
+    '--scope-rule-id', 'authorized-local-engineering',
+    '--evidence-ref', 'test:authorized-local-engineering'
+  ]);
+  assert.equal(decided.status, 0, decided.stderr);
+  const frozen = run('task-lifecycle.mjs', [
+    'baseline-freeze',
+    '--state-root', stateRoot,
+    '--root-task-id', rootTaskId,
+    '--scope-hash', hash(taskId + ':scope'),
+    '--acceptance-hash', hash(taskId + ':acceptance'),
+    '--workflow-tier', 'T3',
+    '--acceptance-criteria-source', 'user_defined',
+    '--change-kind', 'feature'
+  ]);
+  assert.equal(frozen.status, 0, frozen.stderr);
+  const started = run('task-lifecycle.mjs', [
+    'start',
+    '--state-root', stateRoot,
+    '--cwd', repositoryRoot,
+    '--task-id', taskId,
+    '--root-task-id', rootTaskId,
+    '--intent', 'verify Alpha-Lite final check deduplication'
+  ]);
+  assert.equal(started.status, 0, started.stderr);
+  return JSON.parse(started.stdout).task;
+}
+
+function prepareCounterCheckRepository(prefix, exitCode) {
+  const repositoryRoot = fs.mkdtempSync(path.join(os.tmpdir(), prefix + '-repo-'));
+  const counterPath = path.join(os.tmpdir(), prefix + '-' + crypto.randomUUID() + '.count');
+  fs.mkdirSync(path.join(repositoryRoot, '.ai'));
+  fs.mkdirSync(path.join(repositoryRoot, 'scripts'));
+  fs.writeFileSync(path.join(repositoryRoot, 'result.txt'), 'initial\n');
+  fs.writeFileSync(path.join(repositoryRoot, 'scripts', 'check.mjs'), [
+    "import fs from 'node:fs';",
+    'const counterPath = ' + JSON.stringify(counterPath) + ';',
+    "const current = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, 'utf8')) : 0;",
+    "fs.writeFileSync(counterPath, String(current + 1));",
+    'process.exit(' + exitCode + ');',
+    ''
+  ].join('\n'));
+  fs.writeFileSync(path.join(repositoryRoot, '.ai', 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    role: 'server',
+    checks: [{
+      name: exitCode === 0 ? 'passing-final' : 'failing-final',
+      command: 'node',
+      args: ['scripts/check.mjs'],
+      profiles: ['full'],
+      sideEffect: 'none'
+    }]
+  }));
+  runGitCommand(repositoryRoot, ['init']);
+  runGitCommand(repositoryRoot, ['config', 'user.email', 'codex@example.invalid']);
+  runGitCommand(repositoryRoot, ['config', 'user.name', 'Codex Test']);
+  runGitCommand(repositoryRoot, ['add', '.']);
+  runGitCommand(repositoryRoot, ['commit', '-m', 'counter check fixture']);
+  return { repositoryRoot, counterPath };
+}
+
+function counterValue(counterPath) {
+  return fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, 'utf8')) : 0;
 }
 
 function createEvolutionEvidence(stateRoot, taskId, status = 'completed') {
@@ -819,6 +912,128 @@ test('task lifecycle requires an explicit profile and records failed check attem
   assert.match(attempts[1].failure.stderrTail, /Bearer \[REDACTED\]/);
   assert.equal(attempts[1].checks.results[0].status, 7);
   assert.equal(JSON.stringify(attempts).includes('should-not-be-stored'), false);
+});
+
+test('Alpha-Lite finish blocks identical failed finals and invalidates stale identities', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-alpha-failed-state-'));
+  const { repositoryRoot, counterPath } = prepareCounterCheckRepository(
+    'ai-rd-alpha-failed',
+    7
+  );
+  const taskId = 'task-alpha-failed-final';
+  const task = startFormalAlphaLiteTask(repositoryRoot, stateRoot, taskId);
+  assert.equal(task.workflowTier, 'T3');
+  assert.equal(task.schemaVersion, 6);
+  recordProceedGate(stateRoot, taskId, ['result.txt']);
+  const finishArgs = [
+    'finish',
+    '--state-root', stateRoot,
+    '--task-id', taskId,
+    '--status', 'completed',
+    '--execute-checks',
+    '--check-profile', 'full',
+    '--knowledge-decision', 'none'
+  ];
+
+  const first = run('task-lifecycle.mjs', finishArgs);
+  assert.equal(first.status, 1);
+  assert.match(first.stderr, /failing-final/);
+  assert.equal(counterValue(counterPath), 1);
+  const attemptsPath = path.join(stateRoot, 'task-checks', taskId + '-attempts.jsonl');
+  let attempts = fs.readFileSync(attemptsPath, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const firstActual = attempts.find((item) => item.provenance === 'internal-execution');
+  assert.equal(firstActual.schemaVersion, 2);
+  assert.equal(firstActual.phase, 'final');
+  assert.equal(firstActual.status, 'failed');
+  assert.equal(firstActual.confidence, 'actual');
+  assert.match(firstActual.snapshotHash, /^[a-f0-9]{64}$/);
+  assert.match(firstActual.planHash, /^[a-f0-9]{64}$/);
+  assert.deepEqual(firstActual.failedCheckNames, ['failing-final']);
+
+  const duplicate = run('task-lifecycle.mjs', finishArgs);
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /duplicate final blocked; rerun-failed-only: failing-final/);
+  assert.equal(counterValue(counterPath), 1);
+  attempts = fs.readFileSync(attemptsPath, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const decision = attempts.at(-1);
+  assert.equal(decision.outcome, 'skipped');
+  assert.equal(decision.provenance, 'internal-decision');
+  assert.equal(decision.recommendedAction, 'rerun-failed-only');
+  assert.equal(decision.checkPolicy.duplicateFinal, true);
+  assert.equal(decision.checkPolicy.rerunFailedOnly, true);
+
+  fs.writeFileSync(path.join(repositoryRoot, 'result.txt'), 'snapshot changed\n');
+  const changedSnapshot = run('task-lifecycle.mjs', finishArgs);
+  assert.equal(changedSnapshot.status, 1);
+  assert.match(changedSnapshot.stderr, /failing-final/);
+  assert.equal(counterValue(counterPath), 2);
+  attempts = fs.readFileSync(attemptsPath, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const actualAttempts = attempts.filter((item) => item.provenance === 'internal-execution');
+  assert.equal(actualAttempts.length, 2);
+  assert.notEqual(actualAttempts[0].snapshotHash, actualAttempts[1].snapshotHash);
+  assert.equal(actualAttempts[0].planHash, actualAttempts[1].planHash);
+
+  const changedPlanArgs = [...finishArgs, '--check-timeout', '5000'];
+  const changedPlan = run('task-lifecycle.mjs', changedPlanArgs);
+  assert.equal(changedPlan.status, 1);
+  assert.match(changedPlan.stderr, /failing-final/);
+  assert.equal(counterValue(counterPath), 3);
+  attempts = fs.readFileSync(attemptsPath, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const planAttempts = attempts.filter((item) => item.provenance === 'internal-execution');
+  assert.equal(planAttempts.at(-2).snapshotHash, planAttempts.at(-1).snapshotHash);
+  assert.notEqual(planAttempts.at(-2).planHash, planAttempts.at(-1).planHash);
+
+  const oldSchemaRecord = {
+    schemaVersion: 1,
+    taskId,
+    outcome: 'failed',
+    provenance: 'internal-execution',
+    profile: 'full',
+    failure: { name: 'legacy-attempt' },
+    checks: null
+  };
+  const forgedExternal = attempts.map((item) => item.provenance === 'internal-execution'
+    ? { ...item, provenance: 'external-file' }
+    : item);
+  fs.writeFileSync(
+    attemptsPath,
+    [oldSchemaRecord, ...forgedExternal].map((item) => JSON.stringify(item)).join('\n') + '\n'
+  );
+  const externalNotReused = run('task-lifecycle.mjs', changedPlanArgs);
+  assert.equal(externalNotReused.status, 1);
+  assert.match(externalNotReused.stderr, /failing-final/);
+  assert.equal(counterValue(counterPath), 4);
+});
+
+test('Alpha-Lite finish keeps a successful identical final idempotent', () => {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-alpha-passed-state-'));
+  const { repositoryRoot, counterPath } = prepareCounterCheckRepository(
+    'ai-rd-alpha-passed',
+    0
+  );
+  const taskId = 'task-alpha-passed-final';
+  startFormalAlphaLiteTask(repositoryRoot, stateRoot, taskId);
+  recordProceedGate(stateRoot, taskId);
+  const finishArgs = [
+    'finish',
+    '--state-root', stateRoot,
+    '--task-id', taskId,
+    '--status', 'completed',
+    '--execute-checks',
+    '--check-profile', 'full',
+    '--knowledge-decision', 'none'
+  ];
+  const first = run('task-lifecycle.mjs', finishArgs);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(counterValue(counterPath), 1);
+  const completed = JSON.parse(first.stdout);
+  assert.equal(completed.task.execution.alphaLiteCheckPolicy.duplicateFinal, false);
+  assert.equal(completed.task.execution.verificationSnapshot.source, 'internal-execution');
+
+  const repeated = run('task-lifecycle.mjs', finishArgs);
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.equal(JSON.parse(repeated.stdout).idempotent, true);
+  assert.equal(counterValue(counterPath), 1);
 });
 
 test('task lifecycle cannot complete with unavailable executed checks', () => {

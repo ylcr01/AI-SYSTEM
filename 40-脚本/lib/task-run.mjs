@@ -733,7 +733,7 @@ function higherProfile(left, right) {
   return PROFILE_RANK.get(left) >= PROFILE_RANK.get(right) ? left : right;
 }
 
-function alphaLiteFinalCheck(task, options) {
+function alphaLiteFinalCheck(task, options, identity = {}) {
   const alphaLite = effectiveAlphaLite(task);
   if (!alphaLite?.workflowTier) {
     return { checkProfile: options.checkProfile, decision: null };
@@ -750,6 +750,11 @@ function alphaLiteFinalCheck(task, options) {
   const decision = selectAlphaLiteCheckPolicy({
     tier: alphaLite.workflowTier,
     phase: 'final',
+    taskId: identity.taskId,
+    snapshotHash: identity.snapshotHash,
+    planHash: identity.planHash,
+    previousCheck: identity.previousCheck,
+    sharedPrerequisitesChanged: identity.sharedPrerequisitesChanged,
     changeKinds,
     riskSignals,
     unknownImpacts: (task.decisionGate.context?.targetFiles?.length ?? 0) === 0,
@@ -761,6 +766,43 @@ function alphaLiteFinalCheck(task, options) {
     checkProfile: higherProfile(options.checkProfile, decision.effectiveProfile),
     decision
   };
+}
+
+function stableValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(stableValue);
+  }
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.keys(value).sort().map((key) => [key, stableValue(value[key])])
+    );
+  }
+  return value;
+}
+
+function alphaLiteSnapshotHash(snapshot) {
+  if (!snapshot?.treeHash || !snapshot?.indexTreeHash) {
+    return null;
+  }
+  return crypto.createHash('sha256').update(JSON.stringify({
+    treeHash: snapshot.treeHash,
+    indexTreeHash: snapshot.indexTreeHash
+  })).digest('hex');
+}
+
+function alphaLitePlanHash(plan, options) {
+  const value = {
+    schemaVersion: 1,
+    profile: plan.profile ?? null,
+    requestedProfile: plan.requestedProfile ?? null,
+    templateId: plan.templateId ?? null,
+    role: plan.role ?? null,
+    fallbackReason: plan.fallbackReason ?? null,
+    checks: plan.checks,
+    timeoutMs: Number(options.checkTimeout ?? 600000)
+  };
+  return crypto.createHash('sha256')
+    .update(JSON.stringify(stableValue(value))).digest('hex');
 }
 
 function failureReasonMeasurement(value, status) {
@@ -783,6 +825,40 @@ function countMeasurement(value, name) {
     throw new Error(name + ' 必须是非负安全整数');
   }
   return measurement(value, 'reported');
+}
+
+function readCheckPlan(options, task) {
+  const cwd = task.context.context.module?.path
+    ?? task.context.context.gitRoot
+    ?? task.context.context.cwd;
+  const args = [path.join(SYSTEM_ROOT, '40-脚本', 'run-checks.mjs'), '--cwd', cwd];
+  if (options.checkProfile) {
+    args.push('--profile', options.checkProfile);
+  }
+  if (task.baseline?.git?.head) {
+    args.push('--base-ref', task.baseline.git.head);
+  }
+  const result = spawnSync(process.execPath, args, {
+    cwd: SYSTEM_ROOT,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
+    timeout: 15000
+  });
+  if (!result.stdout) {
+    throw new Error('check planner did not return JSON: '
+      + (result.stderr || result.error?.message || 'unknown'));
+  }
+  let plan;
+  try {
+    plan = JSON.parse(result.stdout);
+  } catch (error) {
+    throw new Error('check planner output is invalid JSON: ' + error.message);
+  }
+  if (plan.mode !== 'plan' || !Array.isArray(plan.checks)) {
+    throw new Error('check planner did not return a valid plan');
+  }
+  return plan;
 }
 
 function readChecks(options, task) {
@@ -1038,17 +1114,75 @@ function failedCheck(checks) {
   };
 }
 
+function failedCheckNames(checks) {
+  return [...new Set((checks?.results ?? [])
+    .filter((item) => item.status !== 0 || item.error)
+    .map((item) => item.name)
+    .filter((name) => typeof name === 'string' && name !== ''))];
+}
+
+function checkAttemptsPath(stateRoot, taskId) {
+  return path.join(stateRoot, 'task-checks', taskId + '-attempts.jsonl');
+}
+
+function previousAlphaLiteFinalCheck(stateRoot, taskId, snapshotHash, planHash) {
+  const filePath = checkAttemptsPath(stateRoot, taskId);
+  if (!fs.existsSync(filePath)) {
+    return null;
+  }
+  const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    let record;
+    try {
+      record = JSON.parse(lines[index]);
+    } catch {
+      continue;
+    }
+    if (record.schemaVersion !== 2
+      || record.taskId !== taskId
+      || record.phase !== 'final'
+      || record.provenance !== 'internal-execution'
+      || record.confidence !== 'actual'
+      || record.snapshotHash !== snapshotHash
+      || record.planHash !== planHash
+      || !['passed', 'failed'].includes(record.status)) {
+      continue;
+    }
+    return {
+      taskId: record.taskId,
+      phase: record.phase,
+      provenance: 'internal',
+      confidence: record.confidence,
+      snapshotHash: record.snapshotHash,
+      planHash: record.planHash,
+      status: record.status,
+      failedCheckNames: Array.isArray(record.failedCheckNames)
+        ? record.failedCheckNames
+        : []
+    };
+  }
+  return null;
+}
+
 function appendFailedCheckAttempt(stateRoot, task, details = {}) {
   const directory = path.join(stateRoot, 'task-checks');
-  const filePath = path.join(directory, task.taskId + '-attempts.jsonl');
+  const filePath = checkAttemptsPath(stateRoot, task.taskId);
   fs.mkdirSync(directory, { recursive: true });
   const record = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     taskId: task.taskId,
     recordedAt: new Date().toISOString(),
-    outcome: 'failed',
+    outcome: details.outcome ?? 'failed',
+    phase: details.phase ?? null,
+    status: details.status ?? 'failed',
     provenance: details.provenance ?? 'none',
+    confidence: details.confidence ?? 'unavailable',
     profile: details.profile ?? null,
+    snapshotHash: details.snapshotHash ?? null,
+    planHash: details.planHash ?? null,
+    failedCheckNames: details.failedCheckNames ?? [],
+    recommendedAction: details.recommendedAction ?? null,
+    checkPolicy: details.checkPolicy ?? null,
     failure: details.failure ?? null,
     checks: checksForStorage(details.checks ?? null)
   };
@@ -1563,7 +1697,7 @@ function finishTaskLocked(options = {}) {
     throw new Error('--execute-checks 必须显式提供 --check-profile fast|standard|full|release'
       + '；失败记录: ' + reportPath);
   }
-  const alphaLiteCheck = alphaLiteFinalCheck(task, options);
+  let alphaLiteCheck = alphaLiteFinalCheck(task, options);
   const checkOptions = { ...options, checkProfile: alphaLiteCheck.checkProfile };
   const humanInterventionCount = countMeasurement(
     options.humanInterventionCount,
@@ -1574,6 +1708,72 @@ function finishTaskLocked(options = {}) {
   const beforeChecks = status === 'completed' ? captureWorktreeTree(task) : null;
   if (status === 'completed') {
     assertChangedFilesAllowed(task, beforeChecks);
+  }
+  let alphaLiteCheckIdentity = null;
+  if (status === 'completed' && alphaLiteCheck.decision && checkOptions.executeChecks) {
+    let checkPlan;
+    try {
+      checkPlan = readCheckPlan(checkOptions, task);
+    } catch (error) {
+      const reportPath = appendFailedCheckAttempt(stateRoot, task, {
+        phase: 'final',
+        provenance: 'none',
+        profile: checkOptions.checkProfile ?? null,
+        failure: {
+          name: 'check-plan',
+          status: null,
+          durationMs: null,
+          kind: failureKind(error.message)
+        }
+      });
+      throw new Error(error.message + '; failed check record: ' + reportPath);
+    }
+    const snapshotHash = alphaLiteSnapshotHash(beforeChecks);
+    const planHash = alphaLitePlanHash(checkPlan, checkOptions);
+    const previousCheck = previousAlphaLiteFinalCheck(
+      stateRoot,
+      task.taskId,
+      snapshotHash,
+      planHash
+    );
+    alphaLiteCheckIdentity = {
+      taskId: task.taskId,
+      snapshotHash,
+      planHash,
+      previousCheck,
+      sharedPrerequisitesChanged: false
+    };
+    alphaLiteCheck = alphaLiteFinalCheck(task, checkOptions, alphaLiteCheckIdentity);
+    if (alphaLiteCheck.checkProfile !== checkOptions.checkProfile) {
+      throw new Error('Alpha-Lite final check profile changed after the plan was frozen');
+    }
+    if (alphaLiteCheck.decision.rerunFailedOnly) {
+      const names = previousCheck.failedCheckNames;
+      const reportPath = appendFailedCheckAttempt(stateRoot, task, {
+        outcome: 'skipped',
+        phase: 'final',
+        status: 'failed',
+        provenance: 'internal-decision',
+        confidence: 'actual',
+        profile: checkOptions.checkProfile,
+        snapshotHash,
+        planHash,
+        failedCheckNames: names,
+        recommendedAction: 'rerun-failed-only',
+        checkPolicy: alphaLiteCheck.decision,
+        failure: {
+          name: names.join(', '),
+          status: null,
+          durationMs: null,
+          kind: 'duplicate-final'
+        }
+      });
+      throw new Error('Alpha-Lite duplicate final blocked; rerun-failed-only: '
+        + names.join(', ') + '; decision record: ' + reportPath);
+    }
+    if (alphaLiteCheck.decision.duplicateFinal) {
+      throw new Error('Alpha-Lite duplicate final blocked; the identical internal final already exists');
+    }
   }
   let checkExecution;
   try {
@@ -1604,8 +1804,15 @@ function finishTaskLocked(options = {}) {
       kind: checks.reason ?? 'unavailable'
     };
     const reportPath = appendFailedCheckAttempt(stateRoot, task, {
+      phase: 'final',
+      status: 'failed',
       provenance: checkProvenance,
+      confidence: checkProvenance === 'internal-execution' ? 'actual' : 'unavailable',
       profile: checks.profile ?? checkOptions.checkProfile ?? null,
+      snapshotHash: alphaLiteCheckIdentity?.snapshotHash ?? null,
+      planHash: alphaLiteCheckIdentity?.planHash ?? null,
+      failedCheckNames: failedCheckNames(checks),
+      checkPolicy: alphaLiteCheck.decision,
       failure,
       checks
     });

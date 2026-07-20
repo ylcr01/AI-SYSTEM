@@ -1,6 +1,6 @@
 {
   "checkSelection": {
-    "impactAware": true
+    "impactAware": false
   },
   "checks": [
     {
@@ -16,241 +16,24 @@
         "release"
       ],
       "sideEffect": "none",
-      "required": true,
-      "impacts": [
-        ".gitignore",
-        ".ai/checks.json",
-        "AGENTS.md",
-        "README.md",
-        "10-注册表/",
-        "20-能力模块/",
-        "30-知识库/",
-        "50-检查规则/",
-        "70-文档/"
-      ]
+      "required": true
     },
     {
-      "name": "routing-tests",
+      "name": "lightweight-core-tests",
       "command": "node",
       "args": [
         "--test",
-        "60-测试/routing.test.mjs"
+        "60-测试/light-context.test.mjs",
+        "60-测试/light-task.test.mjs",
+        "60-测试/light-checks.test.mjs"
       ],
       "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "40-脚本/lib/routing.mjs",
-        "60-测试/routing.test.mjs"
-      ]
-    },
-    {
-      "name": "alpha-lite-policy-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "60-测试/alpha-lite-policy.test.mjs",
-        "60-测试/alpha-lite-observation.test.mjs",
-        "60-测试/alpha-lite-check-policy.test.mjs",
-        "60-测试/alpha-lite-governance.test.mjs"
-      ],
-      "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "10-注册表/alpha-lite-policy.json",
-        "40-脚本/build-context.mjs",
-        "40-脚本/task-lifecycle.mjs",
-        "40-脚本/manage-evolution.mjs",
-        "40-脚本/lib/alpha-lite-policy.mjs",
-        "40-脚本/lib/alpha-lite-observation.mjs",
-        "40-脚本/lib/alpha-lite-check-policy.mjs",
-        "40-脚本/lib/alpha-lite-governance.mjs",
-        "40-脚本/lib/context-builder.mjs",
-        "40-脚本/lib/root-task.mjs",
-        "40-脚本/lib/task-run.mjs",
-        "40-脚本/lib/metric-report.mjs",
-        "60-测试/alpha-lite-policy.test.mjs",
-        "60-测试/alpha-lite-observation.test.mjs",
-        "60-测试/alpha-lite-check-policy.test.mjs",
-        "60-测试/alpha-lite-governance.test.mjs"
-      ]
-    },
-    {
-      "name": "observability-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "60-测试/observability.test.mjs"
-      ],
-      "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "40-脚本/collect-task-observability.mjs",
-        "40-脚本/install-task-observer.mjs",
-        "40-脚本/task-observer-hook.mjs",
-        "40-脚本/lib/task-observability.mjs",
-        "60-测试/observability.test.mjs"
-      ]
-    },
-    {
-      "name": "service-scope-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "60-测试/service-scope.test.mjs"
-      ],
-      "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "10-注册表/service-scopes.json",
-        "40-脚本/lib/service-scope.mjs",
-        "40-脚本/task-lifecycle.mjs",
-        "60-测试/service-scope.test.mjs"
-      ]
-    },
-    {
-      "name": "request-intake-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "60-测试/request-intake.test.mjs"
-      ],
-      "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "40-脚本/lib/atomic-file.mjs",
-        "40-脚本/lib/generation-lock.mjs",
-        "40-脚本/lib/request-intake-lock.mjs",
-        "40-脚本/lib/root-task-lock.mjs",
-        "40-脚本/lib/root-task.mjs",
-        "40-脚本/lib/request-intake.mjs",
-        "40-脚本/task-lifecycle.mjs",
-        "60-测试/request-intake.test.mjs"
-      ]
-    },
-    {
-      "name": "root-task-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "60-测试/root-task.test.mjs"
-      ],
-      "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "40-脚本/lib/atomic-file.mjs",
-        "40-脚本/lib/generation-lock.mjs",
-        "40-脚本/lib/root-task-lock.mjs",
-        "40-脚本/lib/root-task.mjs",
-        "40-脚本/lib/task-run-store.mjs",
-        "40-脚本/lib/task-run.mjs",
-        "40-脚本/task-lifecycle.mjs",
-        "60-测试/root-task.test.mjs"
-      ]
-    },
-    {
-      "name": "task-run-store-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "60-测试/task-run-store.test.mjs"
-      ],
-      "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "40-脚本/lib/atomic-file.mjs",
-        "40-脚本/lib/generation-lock.mjs",
-        "40-脚本/lib/task-run-store.mjs",
-        "40-脚本/lib/task-run.mjs",
-        "60-测试/task-run-store.test.mjs"
-      ]
-    },
-    {
-      "name": "worktree-lease-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "60-测试/worktree-lease.test.mjs"
-      ],
-      "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "40-脚本/lib/atomic-file.mjs",
-        "40-脚本/lib/generation-lock.mjs",
-        "40-脚本/lib/root-task-lock.mjs",
-        "40-脚本/lib/worktree-lease.mjs",
-        "40-脚本/lib/task-run-store.mjs",
-        "40-脚本/lib/task-run.mjs",
-        "40-脚本/lib/root-task.mjs",
-        "40-脚本/task-lifecycle.mjs",
-        "60-测试/worktree-lease.test.mjs"
-      ]
-    },
-    {
-      "name": "outcome-evolution-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "60-测试/outcome-projection.test.mjs",
-        "60-测试/evolution-authority.test.mjs",
-        "60-测试/cli.test.mjs"
-      ],
-      "profiles": [
-        "standard"
-      ],
-      "sideEffect": "none",
-      "required": false,
-      "impacts": [
-        "40-脚本/lib/outcome-projection-lock.mjs",
-        "40-脚本/lib/outcome.mjs",
-        "40-脚本/lib/root-task.mjs",
-        "40-脚本/lib/task-run-store.mjs",
-        "40-脚本/lib/task-run.mjs",
-        "40-脚本/lib/evaluation.mjs",
-        "40-脚本/lib/evolution.mjs",
-        "40-脚本/record-outcome.mjs",
-        "40-脚本/manage-evolution.mjs",
-        "60-测试/outcome-projection.test.mjs",
-        "60-测试/evolution-authority.test.mjs",
-        "60-测试/cli.test.mjs"
-      ]
-    },
-    {
-      "name": "system-full-tests",
-      "command": "node",
-      "args": [
-        "--test",
-        "--test-concurrency=2"
-      ],
-      "profiles": [
+        "standard",
         "full",
         "release"
       ],
       "sideEffect": "none",
-      "required": false
+      "required": true
     }
   ]
 }

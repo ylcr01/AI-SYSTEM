@@ -1,0 +1,366 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { atomicWriteFile } from './atomic-file.mjs';
+import { SYSTEM_ROOT } from './registry.mjs';
+
+const TASK_ID_PATTERN = /^task-[0-9]{17}-[a-f0-9]{8}$/;
+const STAGE_NAMES = new Set(['需求理解', '加载能力', '编码']);
+const TERMINAL_STATUSES = new Set(['已验收', '已取消']);
+
+function iso(value = new Date()) {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function durationMs(start, finish) {
+  return Math.max(0, new Date(finish).getTime() - new Date(start).getTime());
+}
+
+function requiredText(value, name, maximum = 4000) {
+  const result = String(value ?? '').trim();
+  if (!result) {
+    throw new Error('缺少' + name);
+  }
+  if (result.length > maximum || /[\0\r\n]/.test(result)) {
+    throw new Error(name + '过长或包含换行');
+  }
+  return result;
+}
+
+function optionalText(value, maximum = 4000) {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+  return requiredText(value, '文本', maximum);
+}
+
+function statePaths(stateRoot) {
+  const root = path.resolve(stateRoot ?? path.join(SYSTEM_ROOT, '80-运行记录'));
+  return {
+    root,
+    active: path.join(root, '进行中'),
+    pending: path.join(root, '.pending'),
+    history: path.join(root, '历史.jsonl')
+  };
+}
+
+function taskPath(paths, taskId) {
+  if (!TASK_ID_PATTERN.test(taskId ?? '')) {
+    throw new Error('任务编号无效');
+  }
+  return path.join(paths.active, taskId + '.json');
+}
+
+function writeTask(paths, task) {
+  atomicWriteFile(
+    taskPath(paths, task.taskId),
+    JSON.stringify(task, null, 2) + '\n',
+    paths.pending
+  );
+}
+
+function readTask(paths, taskId) {
+  const filePath = taskPath(paths, taskId);
+  if (!fs.existsSync(filePath)) {
+    throw new Error('未找到进行中的任务: ' + taskId);
+  }
+  const task = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (task.taskId !== taskId || TERMINAL_STATUSES.has(task.status)) {
+    throw new Error('任务记录无效或已经结束');
+  }
+  return task;
+}
+
+function createTaskId(date = new Date()) {
+  return 'task-' + date.toISOString().replace(/[-:.TZ]/g, '')
+    + '-' + crypto.randomUUID().slice(0, 8);
+}
+
+function compactContext(result = {}) {
+  const context = result.context ?? result;
+  return {
+    kind: context.kind ?? 'transient',
+    gitRoot: context.gitRoot ?? null,
+    branch: context.branch ?? null,
+    head: context.head ?? null,
+    projectId: context.project?.id ?? null,
+    moduleId: context.module?.id ?? null,
+    templateId: context.template?.id ?? null,
+    role: context.module?.role ?? context.template?.role ?? result.role ?? null,
+    filesToRead: Array.isArray(result.filesToRead) ? result.filesToRead : [],
+    skills: Array.isArray(result.skills)
+      ? result.skills.map((item) => ({ name: item.name, path: item.path }))
+      : []
+  };
+}
+
+function closeCurrentStage(task, finishedAt) {
+  if (!task.currentStage) {
+    return;
+  }
+  task.stages.push({
+    name: task.currentStage.name,
+    startedAt: task.currentStage.startedAt,
+    finishedAt,
+    durationMs: durationMs(task.currentStage.startedAt, finishedAt)
+  });
+  task.currentStage = null;
+}
+
+function summedStageMs(task, name) {
+  return task.stages
+    .filter((item) => item.name === name)
+    .reduce((total, item) => total + item.durationMs, 0);
+}
+
+function updateTimings(task, at) {
+  task.timingsMs = {
+    contextLookup: task.contextLookupMs,
+    requirementUnderstanding: summedStageMs(task, '需求理解'),
+    capabilityLoading: summedStageMs(task, '加载能力'),
+    coding: summedStageMs(task, '编码'),
+    verification: task.deliveries.reduce((total, item) => total + item.checkDurationMs, 0),
+    waitingForAcceptance: task.acceptanceWaitMs ?? 0,
+    total: durationMs(task.startedAt, at)
+  };
+}
+
+function historyRows(paths) {
+  if (!fs.existsSync(paths.history)) {
+    return [];
+  }
+  return fs.readFileSync(paths.history, 'utf8').split(/\r?\n/)
+    .filter(Boolean)
+    .map((line, index) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        throw new Error('历史记录第 ' + (index + 1) + ' 行不是有效 JSON');
+      }
+    });
+}
+
+function archiveTask(paths, task) {
+  fs.mkdirSync(paths.root, { recursive: true });
+  fs.appendFileSync(paths.history, JSON.stringify(task) + '\n', 'utf8');
+  fs.rmSync(taskPath(paths, task.taskId));
+}
+
+function average(values) {
+  return values.length === 0
+    ? null
+    : Math.round(values.reduce((total, value) => total + value, 0) / values.length);
+}
+
+function median(values) {
+  if (values.length === 0) {
+    return null;
+  }
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? Math.round((sorted[middle - 1] + sorted[middle]) / 2)
+    : sorted[middle];
+}
+
+export function createTaskRecord(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  const startedAt = iso(options.startedAt ?? new Date());
+  const preparedAt = iso(options.preparedAt ?? new Date());
+  const task = {
+    schemaVersion: 1,
+    taskId: options.taskId ?? createTaskId(new Date(preparedAt)),
+    status: '进行中',
+    summary: requiredText(options.summary, '任务摘要'),
+    cwd: path.resolve(options.cwd ?? process.cwd()),
+    checkProfile: String(options.checkProfile ?? 'light'),
+    startedAt,
+    preparedAt,
+    deliveredAt: null,
+    finishedAt: null,
+    context: compactContext(options.context),
+    contextLookupMs: Math.max(0, Number(options.contextLookupMs ?? 0)),
+    currentStage: { name: '需求理解', startedAt },
+    stages: [],
+    deliveries: [],
+    deliveryCount: 0,
+    userRejectCount: 0,
+    reworkCount: 0,
+    firstPass: null,
+    acceptanceWaitMs: 0,
+    residualRisk: null,
+    knowledgeCandidate: null,
+    resultNote: null,
+    timingsMs: null
+  };
+  writeTask(paths, task);
+  return { task, filePath: taskPath(paths, task.taskId), stateRoot: paths.root };
+}
+
+export function moveTaskStage(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  const task = readTask(paths, options.taskId);
+  const name = requiredText(options.name, '阶段名称', 20);
+  if (!STAGE_NAMES.has(name)) {
+    throw new Error('阶段只能是：需求理解、加载能力、编码');
+  }
+  const changedAt = iso(options.at ?? new Date());
+  if (task.currentStage?.name !== name) {
+    closeCurrentStage(task, changedAt);
+    task.currentStage = { name, startedAt: changedAt };
+  }
+  updateTimings(task, changedAt);
+  writeTask(paths, task);
+  return { task, filePath: taskPath(paths, task.taskId), stateRoot: paths.root };
+}
+
+export function recordDelivery(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  const task = readTask(paths, options.taskId);
+  const check = options.check ?? {};
+  const checkStartedAt = iso(check.startedAt ?? new Date());
+  const checkFinishedAt = iso(check.finishedAt ?? new Date());
+  const checkStatus = String(check.status ?? 'unavailable');
+  if (!['passed', 'failed', 'skipped', 'unavailable'].includes(checkStatus)) {
+    throw new Error('验证状态无效');
+  }
+  closeCurrentStage(task, checkStartedAt);
+  const delivery = {
+    number: task.deliveryCount + 1,
+    deliveredAt: checkFinishedAt,
+    checkProfile: String(check.profile ?? task.checkProfile),
+    checkStatus,
+    checkDurationMs: Math.max(
+      0,
+      Number(check.durationMs ?? durationMs(checkStartedAt, checkFinishedAt))
+    ),
+    checks: Array.isArray(check.results) ? check.results : [],
+    changedFiles: Array.isArray(options.changedFiles) ? options.changedFiles : [],
+    note: optionalText(options.note),
+    residualRisk: optionalText(options.residualRisk),
+    knowledgeCandidate: optionalText(options.knowledgeCandidate)
+  };
+  task.deliveries.push(delivery);
+  task.deliveryCount = delivery.number;
+  task.deliveredAt = checkFinishedAt;
+  task.resultNote = delivery.note;
+  task.residualRisk = delivery.residualRisk;
+  task.knowledgeCandidate = delivery.knowledgeCandidate;
+  if (checkStatus === 'failed' || checkStatus === 'unavailable') {
+    task.status = '需要修改';
+    task.reworkCount += 1;
+    task.currentStage = { name: '编码', startedAt: checkFinishedAt };
+  } else {
+    task.status = '等待验收';
+    task.currentStage = null;
+  }
+  updateTimings(task, checkFinishedAt);
+  writeTask(paths, task);
+  return { task, delivery, filePath: taskPath(paths, task.taskId), stateRoot: paths.root };
+}
+
+export function acceptTask(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  const task = readTask(paths, options.taskId);
+  const decision = String(options.decision ?? '');
+  if (!['passed', 'rejected'].includes(decision)) {
+    throw new Error('验收决定只能是通过或退回');
+  }
+  const decidedAt = iso(options.at ?? new Date());
+  const latest = task.deliveries.at(-1);
+  if (!latest || !['passed', 'skipped'].includes(latest.checkStatus)) {
+    throw new Error('只有已经交付且未被验证判定失败的任务才能验收');
+  }
+  task.acceptanceWaitMs += durationMs(task.deliveredAt, decidedAt);
+  task.acceptance = {
+    decision,
+    decidedAt,
+    note: optionalText(options.note)
+  };
+  if (decision === 'rejected') {
+    task.status = '需要修改';
+    task.userRejectCount += 1;
+    task.reworkCount += 1;
+    task.currentStage = { name: '编码', startedAt: decidedAt };
+    updateTimings(task, decidedAt);
+    writeTask(paths, task);
+    return { task, filePath: taskPath(paths, task.taskId), stateRoot: paths.root };
+  }
+  task.status = '已验收';
+  task.finishedAt = decidedAt;
+  task.firstPass = task.deliveryCount === 1 && task.userRejectCount === 0;
+  updateTimings(task, decidedAt);
+  archiveTask(paths, task);
+  return { task, filePath: null, stateRoot: paths.root };
+}
+
+export function cancelTask(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  const task = readTask(paths, options.taskId);
+  const cancelledAt = iso(options.at ?? new Date());
+  closeCurrentStage(task, cancelledAt);
+  task.status = '已取消';
+  task.finishedAt = cancelledAt;
+  task.resultNote = optionalText(options.note) ?? '用户取消';
+  updateTimings(task, cancelledAt);
+  archiveTask(paths, task);
+  return { task, filePath: null, stateRoot: paths.root };
+}
+
+export function showTask(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  return { task: readTask(paths, options.taskId), stateRoot: paths.root };
+}
+
+export function listActiveTasks(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  if (!fs.existsSync(paths.active)) {
+    return { tasks: [], stateRoot: paths.root };
+  }
+  const tasks = fs.readdirSync(paths.active)
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => JSON.parse(fs.readFileSync(path.join(paths.active, name), 'utf8')))
+    .sort((left, right) => left.startedAt.localeCompare(right.startedAt));
+  return { tasks, stateRoot: paths.root };
+}
+
+export function taskReport(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  const history = historyRows(paths);
+  const accepted = history.filter((task) => task.status === '已验收');
+  const active = listActiveTasks({ stateRoot: paths.root }).tasks;
+  const firstPass = accepted.filter((task) => task.firstPass === true).length;
+  const stageKeys = [
+    'contextLookup',
+    'requirementUnderstanding',
+    'capabilityLoading',
+    'coding',
+    'verification',
+    'waitingForAcceptance'
+  ];
+  const averageStageMs = Object.fromEntries(stageKeys.map((key) => [
+    key,
+    average(accepted.map((task) => task.timingsMs?.[key]).filter(Number.isFinite))
+  ]));
+  const bottleneck = Object.entries(averageStageMs)
+    .filter(([, value]) => Number.isFinite(value))
+    .sort((left, right) => right[1] - left[1])[0] ?? null;
+  return {
+    generatedAt: new Date().toISOString(),
+    taskCount: history.length,
+    activeCount: active.length,
+    acceptedCount: accepted.length,
+    cancelledCount: history.filter((task) => task.status === '已取消').length,
+    firstPassCount: firstPass,
+    firstPassRate: accepted.length === 0 ? null : Number((firstPass / accepted.length).toFixed(4)),
+    reworkTaskCount: accepted.filter((task) => task.reworkCount > 0).length,
+    verificationExecutedCount: accepted.filter((task) => (
+      task.deliveries.some((delivery) => delivery.checkStatus === 'passed')
+    )).length,
+    averageTotalMs: average(accepted.map((task) => task.timingsMs?.total).filter(Number.isFinite)),
+    medianTotalMs: median(accepted.map((task) => task.timingsMs?.total).filter(Number.isFinite)),
+    averageStageMs,
+    bottleneck: bottleneck ? { stage: bottleneck[0], averageMs: bottleneck[1] } : null,
+    stateRoot: paths.root
+  };
+}

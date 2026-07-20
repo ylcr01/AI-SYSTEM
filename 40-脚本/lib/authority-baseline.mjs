@@ -11,9 +11,16 @@ export const AUTHORITY_BASELINE_REGISTRY = Object.freeze({
     version: 'V1.0',
     status: 'confirmed-frozen',
     relativePath: '70-文档/10-架构/40-AI软件工程操作系统V1.0权威基线.md'
+  }),
+  'V1.1': Object.freeze({
+    id: 'ai-rd-os-v1.1-lightweight-baseline',
+    documentIdentity: 'AI 研发操作系统 V1.1 轻量权威基线',
+    version: 'V1.1',
+    status: 'active',
+    relativePath: '70-文档/10-架构/50-AI研发操作系统V1.1轻量权威基线.md'
   })
 });
-export const AUTHORITY_BASELINE = AUTHORITY_BASELINE_REGISTRY['V1.0'];
+export const AUTHORITY_BASELINE = AUTHORITY_BASELINE_REGISTRY['V1.1'];
 
 const SYSTEM_AREAS = new Set([
   'architecture',
@@ -121,6 +128,6 @@ export function resolveAuthorityBaseline(options = {}) {
 
 export function assertEvolutionTargetsAllowed(targets) {
   if (targets.some((target) => isAuthorityProtectionPath(target.absolutePath ?? target))) {
-    throw new Error('自动演化不得把 V1.0 权威基线作为 target，也不得修改权威注册');
+    throw new Error('自动演化不得把当前权威基线作为目标，也不得修改权威注册');
   }
 }

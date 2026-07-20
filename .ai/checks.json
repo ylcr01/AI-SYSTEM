@@ -25,7 +25,9 @@
         "--test",
         "60-测试/light-context.test.mjs",
         "60-测试/light-task.test.mjs",
-        "60-测试/light-checks.test.mjs"
+        "60-测试/light-checks.test.mjs",
+        "60-测试/light-registry.test.mjs",
+        "60-测试/light-system.test.mjs"
       ],
       "profiles": [
         "standard",

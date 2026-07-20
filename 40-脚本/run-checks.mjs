@@ -2,291 +2,222 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from './lib/args.mjs';
-import {
-  assertCheckSafety,
-  buildWindowsBatchCommand,
-  CHECK_PROFILES,
-  manifestChecks,
-  mergeProjectAndTemplateChecks,
-  planChecks
-} from './lib/check-plan.mjs';
-import { runCommandWithTail } from './lib/check-executor.mjs';
 import { findGitRoot, resolveContext } from './lib/registry.mjs';
 
 const args = parseArgs(process.argv.slice(2));
 const cwd = path.resolve(args.cwd ?? process.cwd());
 const profile = String(args.profile ?? 'full');
-let context;
-let gitRoot;
-let checkRoot;
+const PROFILES = new Set(['fast', 'standard', 'full', 'release']);
 
-if (!CHECK_PROFILES.has(profile)) {
-  console.error('--profile 只能是 fast、standard、full 或 release');
-  process.exit(1);
+function readJson(filePath) {
+  return fs.existsSync(filePath)
+    ? JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    : null;
 }
 
-function readPackageScripts(root) {
-  const filePath = path.join(root, 'package.json');
-  if (!fs.existsSync(filePath)) {
-    return null;
+function manifestChecks(manifest, source) {
+  if (!manifest || !Array.isArray(manifest.checks)) {
+    return [];
   }
-  const packageJson = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  const scripts = packageJson.scripts ?? {};
-  const manager = fs.existsSync(path.join(root, 'pnpm-lock.yaml'))
-    ? 'pnpm'
-    : fs.existsSync(path.join(root, 'yarn.lock'))
-      ? 'yarn'
-      : 'npm';
-  const preferred = ['typecheck', 'type-check', 'lint', 'test', 'build'];
-  return preferred.filter((name) => scripts[name]).map((name) => {
-    const managerArgs = manager === 'npm' ? ['run', name] : [name];
-    const profiles = ['lint', 'build'].includes(name)
-      ? ['full', 'release']
-      : ['standard', 'full', 'release'];
+  return manifest.checks.map((check, index) => {
+    if (!check || typeof check !== 'object'
+      || typeof check.name !== 'string'
+      || typeof check.command !== 'string'
+      || !Array.isArray(check.args)
+      || check.args.some((item) => typeof item !== 'string')
+      || (check.profiles !== undefined
+        && (!Array.isArray(check.profiles)
+          || check.profiles.some((item) => !PROFILES.has(item))))) {
+      throw new Error(source + ' 的 checks[' + index + '] 无效');
+    }
+    if (/[\0\r\n]/.test(check.command)
+      || check.args.some((item) => /[\0\r\n]/.test(item))) {
+      throw new Error(check.name + ' 包含不安全的命令字符');
+    }
+    const name = check.name.toLowerCase();
+    const inferredProfiles = /text|integrity|format|spell/.test(name)
+      ? ['fast', 'standard', 'full', 'release']
+      : /type|test|compile/.test(name)
+        ? ['standard', 'full', 'release']
+        : ['full', 'release'];
     return {
-      name,
-      command: process.platform === 'win32' ? process.env.ComSpec ?? 'cmd.exe' : manager,
-      args: process.platform === 'win32'
-        ? ['/d', '/s', '/c', [manager, ...managerArgs].join(' ')]
-        : managerArgs,
-      profiles,
-      sideEffect: null,
-      required: false
+      ...check,
+      profiles: check.profiles ?? inferredProfiles,
+      required: check.required === true,
+      source
     };
   });
 }
 
-function readManifest(manifestPath) {
-  if (manifestPath && fs.existsSync(manifestPath)) {
-    return JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+function packageChecks(root) {
+  const packageJson = readJson(path.join(root, 'package.json'));
+  if (!packageJson?.scripts) {
+    return [];
   }
-  return null;
+  const manager = fs.existsSync(path.join(root, 'pnpm-lock.yaml')) ? 'pnpm' : 'npm';
+  return ['typecheck', 'lint', 'test', 'build']
+    .filter((name) => packageJson.scripts[name])
+    .map((name) => ({
+      name,
+      command: manager,
+      args: manager === 'npm' ? ['run', name] : [name],
+      profiles: name === 'test'
+        ? ['standard', 'full', 'release']
+        : ['full', 'release'],
+      required: false,
+      source: 'package.json'
+    }));
 }
 
-function gitPaths(root, gitArgs) {
-  const result = spawnSync('git', ['-C', root, ...gitArgs], {
+function mergeChecks(templateChecks, projectChecks) {
+  const merged = new Map(templateChecks.map((check) => [check.name, check]));
+  for (const check of projectChecks) {
+    merged.set(check.name, check);
+  }
+  return [...merged.values()];
+}
+
+function discover(context, root) {
+  const projectManifestPath = fs.existsSync(path.join(root, '.ai', 'checks.json'))
+    ? path.join(root, '.ai', 'checks.json')
+    : path.join(root, '.ai', 'manifest.json');
+  const templateManifestPath = context.templatePath && context.template?.knowledge?.manifest
+    ? path.join(context.templatePath, context.template.knowledge.manifest)
+    : null;
+  const projectChecks = manifestChecks(readJson(projectManifestPath), projectManifestPath);
+  const templateChecks = templateManifestPath
+    ? manifestChecks(readJson(templateManifestPath), templateManifestPath)
+    : [];
+  let checks = mergeChecks(templateChecks, projectChecks);
+  if (checks.length === 0) {
+    checks = packageChecks(root);
+  }
+  if (checks.length === 0 && fs.existsSync(path.join(root, 'mvnw.cmd'))) {
+    checks = [{
+      name: 'compile',
+      command: path.join(root, 'mvnw.cmd'),
+      args: ['-DskipTests', 'compile'],
+      profiles: ['standard', 'full', 'release'],
+      required: false,
+      source: 'mvnw.cmd'
+    }];
+  }
+  return checks.filter((check) => check.profiles.includes(profile));
+}
+
+function changedFiles(root) {
+  const result = spawnSync('git', ['-C', root, 'status', '--porcelain=v1', '-z'], {
     encoding: 'utf8',
     windowsHide: true,
     timeout: 10000
   });
-  if (result.error || result.status !== 0) {
-    return null;
+  if (result.status !== 0) {
+    return [];
   }
-  return result.stdout.split('\0').filter(Boolean);
+  return result.stdout.split('\0').filter(Boolean).map((line) => line.slice(3));
 }
 
-function discoverChangedFiles(root, baseRef) {
-  const reference = baseRef ? String(baseRef) : 'HEAD';
-  if (reference.startsWith('-') || /[\0\r\n]/.test(reference)) {
-    return { files: [], confidence: 'unavailable' };
+function resolveCommand(command) {
+  if (process.platform !== 'win32') {
+    return { command, argsPrefix: [] };
   }
-  const tracked = gitPaths(root, ['diff', '--relative', '--name-only', '-z', reference, '--']);
-  const untracked = gitPaths(root, ['ls-files', '--others', '--exclude-standard', '-z']);
-  if (!tracked || !untracked) {
-    return { files: [], confidence: 'unavailable' };
-  }
-  return {
-    files: [...new Set([...tracked, ...untracked])],
-    confidence: 'actual'
-  };
-}
-
-function resolveWindowsCommand(command) {
   const extension = path.extname(command).toLowerCase();
-  if (extension === '.exe' || extension === '.com') {
-    return { command, batch: false };
+  if (['.cmd', '.bat'].includes(extension)) {
+    return {
+      command: process.env.ComSpec ?? 'cmd.exe',
+      argsPrefix: ['/d', '/s', '/c', command]
+    };
   }
-  if (extension === '.cmd' || extension === '.bat') {
-    return { command, batch: true };
+  if (extension) {
+    return { command, argsPrefix: [] };
   }
   const located = spawnSync('where.exe', [command], {
     encoding: 'utf8',
     windowsHide: true,
     timeout: 10000
   });
-  const candidates = located.status === 0
-    ? located.stdout.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)
-    : [];
-  const native = candidates.find((item) => ['.exe', '.com'].includes(path.extname(item).toLowerCase()));
-  if (native) {
-    return { command: native, batch: false };
-  }
-  const batch = candidates.find((item) => ['.cmd', '.bat'].includes(path.extname(item).toLowerCase()));
-  return batch
-    ? { command: batch, batch: true }
-    : { command, batch: false };
+  const candidate = located.status === 0
+    ? located.stdout.split(/\r?\n/).find((item) => /\.(cmd|bat)$/i.test(item.trim()))
+    : null;
+  return candidate
+    ? {
+      command: process.env.ComSpec ?? 'cmd.exe',
+      argsPrefix: ['/d', '/s', '/c', candidate.trim()]
+    }
+    : { command, argsPrefix: [] };
 }
 
-function spawnCheck(check, options) {
-  if (process.platform !== 'win32') {
-    return runCommandWithTail(check.command, check.args, options);
-  }
-  const resolved = resolveWindowsCommand(check.command);
-  if (!resolved.batch) {
-    return runCommandWithTail(resolved.command, check.args, options);
-  }
-  const commandLine = buildWindowsBatchCommand(resolved.command, check.args);
-  return runCommandWithTail(
-    process.env.ComSpec ?? 'cmd.exe',
-    ['/d', '/s', '/v:off', '/c', commandLine],
-    { ...options, windowsVerbatimArguments: true }
-  );
+function tail(value, maximum = 4000) {
+  const text = String(value ?? '');
+  return {
+    text: text.slice(-maximum),
+    bytes: Buffer.byteLength(text),
+    truncated: text.length > maximum
+  };
 }
 
-function discoverChecks(root) {
-  const checksManifestPath = path.join(root, '.ai', 'checks.json');
-  const projectManifestPath = fs.existsSync(checksManifestPath)
-    ? checksManifestPath
-    : path.join(root, '.ai', 'manifest.json');
-  const templateManifestPath = context.templatePath && context.template?.knowledge?.manifest
-    ? path.join(context.templatePath, context.template.knowledge.manifest)
-    : null;
-  const projectManifest = readManifest(projectManifestPath);
-  const templateManifest = templateManifestPath
-    && path.resolve(templateManifestPath) !== path.resolve(projectManifestPath)
-    ? readManifest(templateManifestPath)
-    : null;
-  const role = context.module?.role
-    ?? context.template?.role
-    ?? projectManifest?.role
-    ?? templateManifest?.role
-    ?? null;
-  const projectChecks = manifestChecks(projectManifest, role, root);
-  const templateChecks = manifestChecks(
-    templateManifest,
-    context.template?.role ?? templateManifest?.role ?? null,
-    context.templatePath
-  ) ?? [];
-  let checks;
-
-  if (projectChecks) {
-    checks = mergeProjectAndTemplateChecks(projectChecks, templateChecks, {
-      templateRoot: context.templatePath
-    });
-  } else if (templateChecks.length > 0) {
-    checks = mergeProjectAndTemplateChecks([], templateChecks, {
-      templateRoot: context.templatePath
-    });
-  } else {
-    checks = readPackageScripts(root);
-  }
-  if (!checks && fs.existsSync(path.join(root, 'mvnw.cmd'))) {
-    checks = [
-      {
-        name: 'compile',
-        command: path.join(root, 'mvnw.cmd'),
-        args: ['-DskipTests', 'compile'],
-        profiles: ['standard', 'full', 'release'],
-        sideEffect: null,
-        required: false
-      },
-      {
-        name: 'test',
-        command: path.join(root, 'mvnw.cmd'),
-        args: ['test'],
-        profiles: ['full', 'release'],
-        sideEffect: null,
-        required: false
-      }
-    ];
-  }
-  if (!checks && fs.existsSync(path.join(root, 'pom.xml'))) {
-    checks = [
-      {
-        name: 'compile',
-        command: 'mvn',
-        args: ['-DskipTests', 'compile'],
-        profiles: ['standard', 'full', 'release'],
-        sideEffect: null,
-        required: false
-      },
-      {
-        name: 'test',
-        command: 'mvn',
-        args: ['test'],
-        profiles: ['full', 'release'],
-        sideEffect: null,
-        required: false
-      }
-    ];
-  }
-  assertCheckSafety(checks ?? [], role, root);
-  const changes = discoverChangedFiles(root, args['base-ref']);
-  const plan = planChecks(checks ?? [], profile, {
-    impactAware: projectManifest?.checkSelection?.impactAware === true,
-    changedFiles: changes.files,
-    changeConfidence: changes.confidence
+function execute(check, root, timeout) {
+  const startedAt = Date.now();
+  const command = resolveCommand(check.command);
+  const execution = spawnSync(command.command, [...command.argsPrefix, ...check.args], {
+    cwd: root,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout,
+    shell: false,
+    maxBuffer: 4 * 1024 * 1024
   });
-  return { ...plan, role };
+  return {
+    name: check.name,
+    source: check.source,
+    status: execution.status,
+    durationMs: Date.now() - startedAt,
+    stdout: tail(execution.stdout),
+    stderr: tail(execution.stderr),
+    error: execution.error?.message ?? null
+  };
 }
 
 try {
-  context = resolveContext({ cwd });
-  gitRoot = context.gitRoot ?? findGitRoot(cwd) ?? cwd;
-  checkRoot = context.modulePath ?? gitRoot;
-  const plan = discoverChecks(checkRoot);
-  const { checks, role } = plan;
+  if (!PROFILES.has(profile)) {
+    throw new Error('检查档位只能是 fast、standard、full 或 release');
+  }
+  const context = resolveContext({ cwd });
+  const gitRoot = context.gitRoot ?? findGitRoot(cwd) ?? cwd;
+  const checkRoot = context.modulePath ?? gitRoot;
+  const checks = discover(context, checkRoot);
   if (!args.execute) {
     console.log(JSON.stringify({
       mode: 'plan',
-      profile: plan.effectiveProfile,
-      requestedProfile: plan.requestedProfile,
+      profile,
       gitRoot,
       checkRoot,
       templateId: context.template?.id ?? null,
-      role,
-      changedFiles: plan.changedFiles,
-      unmatchedFiles: plan.unmatchedFiles,
-      fallbackReason: plan.fallbackReason,
-      checks,
-      note: '添加 --execute 后才会运行外部仓库命令'
+      changedFiles: changedFiles(gitRoot),
+      checks
     }, null, 2));
   } else {
-    const timeout = Number(args.timeout ?? 600000);
     const results = [];
     for (const check of checks) {
-      const startedAt = Date.now();
-      const result = spawnCheck(check, {
-        cwd: checkRoot,
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout
-      });
-      results.push({
-        name: check.name,
-        command: [check.command, ...check.args].join(' '),
-        status: result.status,
-        durationMs: Date.now() - startedAt,
-        stdout: result.stdout ?? '',
-        stdoutBytes: result.stdoutBytes ?? 0,
-        stdoutTruncated: result.stdoutTruncated ?? false,
-        stderr: result.stderr ?? '',
-        stderrBytes: result.stderrBytes ?? 0,
-        stderrTruncated: result.stderrTruncated ?? false,
-        error: result.error?.message ?? null
-      });
+      const result = execute(check, checkRoot, Number(args.timeout ?? 600000));
+      results.push(result);
       if (result.status !== 0 || result.error) {
         break;
       }
     }
-    const noChecks = checks.length === 0;
-    const ok = !noChecks
+    const ok = checks.length > 0
       && results.length === checks.length
       && results.every((item) => item.status === 0 && !item.error);
     console.log(JSON.stringify({
       mode: 'execute',
-      profile: plan.effectiveProfile,
-      requestedProfile: plan.requestedProfile,
+      profile,
       gitRoot,
       checkRoot,
       templateId: context.template?.id ?? null,
-      role,
-      changedFiles: plan.changedFiles,
-      unmatchedFiles: plan.unmatchedFiles,
-      fallbackReason: plan.fallbackReason,
+      changedFiles: changedFiles(gitRoot),
       plannedChecks: checks.length,
-      status: noChecks ? 'unavailable' : ok ? 'passed' : 'failed',
-      reason: noChecks ? 'no-checks-for-profile' : null,
+      status: checks.length === 0 ? 'unavailable' : ok ? 'passed' : 'failed',
+      reason: checks.length === 0 ? 'no-checks-for-profile' : null,
       ok,
       results
     }, null, 2));
@@ -295,6 +226,6 @@ try {
     }
   }
 } catch (error) {
-  console.error('验证编排失败: ' + error.message);
+  console.error('检查失败: ' + error.message);
   process.exitCode = 1;
 }

@@ -96,7 +96,7 @@ function help() {
   remove-path --key <local-path-key>
   remove --kind <template|project> --id <id> --confirm <id>
 
-也可以直接编辑 templates.json、projects.json 和 local.paths.json；修改后运行 validate-registry.mjs --probe --json。
+也可以直接编辑 templates.json、projects.json 和 local.paths.json；修改后运行 check-system.mjs。
 登记和绑定不会复制代码、迁移代码、提交或推送。`);
 }
 

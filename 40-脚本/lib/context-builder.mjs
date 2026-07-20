@@ -1,190 +1,181 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  classifyAlphaLiteTask,
-  loadAlphaLitePolicy
-} from './alpha-lite-policy.mjs';
-import { selectAlphaLiteContext } from './alpha-lite-governance.mjs';
-import { resolveAuthorityBaseline } from './authority-baseline.mjs';
-import { validateManifestRoutes } from './check-plan.mjs';
-import { publicContext, resolveContext, SYSTEM_ROOT, VALID_ROLES } from './registry.mjs';
-import { inferRoleFromContext, selectSkills } from './routing.mjs';
+import { publicContext, resolveContext, SYSTEM_ROOT } from './registry.mjs';
 
-const ALPHA_LITE_POLICY_PATH = path.join(SYSTEM_ROOT, '10-注册表', 'alpha-lite-policy.json');
+const ROLE_SKILLS = {
+  web: 'develop-web',
+  app: 'develop-app',
+  server: 'develop-server'
+};
+
+const INTENT_SKILLS = [
+  { name: 'clarify-requirements', pattern: /需求|澄清|确认范围|验收标准|requirement/i },
+  { name: 'design-ui', pattern: /界面|交互|页面|表单|表格|弹窗|\bui\b|\bux\b/i },
+  { name: 'integrate-systems', pattern: /联调|集成|接口契约|跨仓|对接|integration/i },
+  { name: 'operate-environments', pattern: /环境|部署|发布|运行服务|日志|运维|deploy|runtime/i },
+  { name: 'curate-knowledge', pattern: /经验|知识|提炼|晋升|归档|去重|knowledge/i }
+];
 
 function pathContains(parentPath, childPath) {
   const relative = path.relative(parentPath, childPath);
-  return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
+  return relative === ''
+    || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
 }
 
-export function existingFile(base, relativePath, allowedRoot = null) {
-  if (!base || !relativePath) {
+export function existingFile(base, relativePath, allowedRoot = base) {
+  if (!base || !relativePath || typeof relativePath !== 'string') {
     return null;
   }
-  if (typeof relativePath !== 'string' || (allowedRoot !== null && typeof allowedRoot !== 'string')) {
-    throw new Error('仓库入口路径必须是字符串');
-  }
-  if (path.isAbsolute(relativePath)) {
-    throw new Error('仓库入口必须使用相对路径: ' + relativePath);
-  }
-  const root = path.resolve(base);
-  const boundary = allowedRoot ? path.resolve(root, allowedRoot) : root;
-  const candidate = path.resolve(root, relativePath);
-  if (!pathContains(root, boundary) || !pathContains(boundary, candidate)) {
-    throw new Error('仓库入口路径越界: ' + relativePath);
-  }
-  if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+  const root = path.resolve(allowedRoot ?? base);
+  const candidate = path.resolve(base, relativePath);
+  if (!pathContains(root, candidate)
+    || !fs.existsSync(candidate)
+    || !fs.statSync(candidate).isFile()) {
     return null;
   }
-  const realRoot = fs.realpathSync(root);
-  const realBoundary = fs.existsSync(boundary) ? fs.realpathSync(boundary) : boundary;
-  const realCandidate = fs.realpathSync(candidate);
-  if (!pathContains(realRoot, realBoundary) || !pathContains(realBoundary, realCandidate)) {
-    throw new Error('仓库入口符号链接越界: ' + relativePath);
-  }
-  return candidate;
+  const realRoot = fs.realpathSync.native(root);
+  const realCandidate = fs.realpathSync.native(candidate);
+  return pathContains(realRoot, realCandidate) ? realCandidate : null;
 }
 
-function routedKnowledgeFiles(base, manifestRelativePath, knowledgeRoot, intent) {
-  const manifestPath = existingFile(base, manifestRelativePath, knowledgeRoot);
-  if (!manifestPath) {
+function addFile(files, filePath) {
+  if (filePath && !files.includes(filePath)) {
+    files.push(filePath);
+  }
+}
+
+function inferRole(context, intent) {
+  const registered = context.module?.role ?? context.template?.role ?? null;
+  if (registered) {
+    return registered;
+  }
+  if (/后端|服务端|java|spring|接口实现/i.test(intent)) {
+    return 'server';
+  }
+  if (/小程序|移动端|uni-?app|app/i.test(intent)) {
+    return 'app';
+  }
+  if (/前端|网页|页面|vue|react|web/i.test(intent)) {
+    return 'web';
+  }
+  return null;
+}
+
+function selectSkills(role, intent) {
+  const names = [];
+  for (const route of INTENT_SKILLS) {
+    if (route.pattern.test(intent)) {
+      names.push(route.name);
+    }
+  }
+  if (ROLE_SKILLS[role] && !names.includes(ROLE_SKILLS[role])) {
+    names.push(ROLE_SKILLS[role]);
+  }
+  return names.slice(0, 2).map((name) => ({
+    name,
+    path: path.join(SYSTEM_ROOT, '20-能力模块', name, 'SKILL.md')
+  })).filter((item) => fs.existsSync(item.path));
+}
+
+function routedFiles(base, manifestPath, intent) {
+  if (!base || !manifestPath || !fs.existsSync(manifestPath)) {
     return [];
   }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  const routeIssues = validateManifestRoutes(manifest);
-  if (routeIssues.length > 0) {
-    throw new Error('manifest 路由配置无效: ' + routeIssues.map((issue) => {
-      return issue.location + ' ' + issue.message;
-    }).join('；'));
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch {
+    return [];
   }
-  const normalizedIntent = String(intent ?? '').toLowerCase();
-  const selected = [manifestPath];
-  for (const route of manifest.routes ?? []) {
-    const matched = (route.keywords ?? []).some((keyword) => {
-      return normalizedIntent.includes(String(keyword).toLowerCase());
-    });
-    if (!matched) {
+  if (!Array.isArray(manifest.routes)) {
+    return [];
+  }
+  const normalizedIntent = intent.toLowerCase();
+  const results = [];
+  for (const route of manifest.routes) {
+    const matched = Array.isArray(route?.keywords)
+      && route.keywords.some((keyword) => (
+        typeof keyword === 'string' && normalizedIntent.includes(keyword.toLowerCase())
+      ));
+    if (!matched || !Array.isArray(route.read)) {
       continue;
     }
-    for (const relativePath of route.read ?? []) {
-      const filePath = existingFile(base, relativePath, knowledgeRoot);
-      if (filePath) {
-        selected.push(filePath);
-      }
+    for (const relativePath of route.read) {
+      addFile(results, existingFile(base, relativePath));
     }
   }
-  return selected;
+  return results;
 }
 
-export function inferLocalRole(base) {
-  const manifestPath = existingFile(base, '.ai/manifest.json', '.ai');
-  if (!manifestPath) {
-    return null;
+function contextFiles(context, skills, intent) {
+  const projectFacts = [];
+  const templateFacts = [];
+  const projectBase = context.projectPath ?? context.modulePath ?? null;
+  const moduleBase = context.modulePath ?? null;
+
+  addFile(projectFacts, existingFile(projectBase, context.project?.entrypoints?.agents));
+  addFile(projectFacts, existingFile(moduleBase, 'AGENTS.md'));
+  const moduleManifest = existingFile(moduleBase, '.ai/manifest.json');
+  addFile(projectFacts, moduleManifest);
+  for (const filePath of routedFiles(moduleBase, moduleManifest, intent).slice(0, 2)) {
+    addFile(projectFacts, filePath);
   }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  return VALID_ROLES.has(manifest.role) ? manifest.role : null;
+  addFile(projectFacts, existingFile(projectBase, context.project?.entrypoints?.docs));
+
+  addFile(templateFacts, existingFile(
+    context.templatePath,
+    context.template?.entrypoints?.agents
+  ));
+  const templateManifest = existingFile(
+    context.templatePath,
+    context.template?.knowledge?.manifest
+  );
+  addFile(templateFacts, templateManifest);
+  for (const filePath of routedFiles(context.templatePath, templateManifest, intent).slice(0, 2)) {
+    addFile(templateFacts, filePath);
+  }
+  addFile(templateFacts, existingFile(
+    context.templatePath,
+    context.template?.entrypoints?.manifest
+  ));
+
+  if (context.gitRoot && path.resolve(context.gitRoot) === path.resolve(SYSTEM_ROOT)) {
+    addFile(projectFacts, path.join(SYSTEM_ROOT, 'AGENTS.md'));
+  }
+  if (projectFacts.length === 0 && templateFacts.length === 0) {
+    addFile(projectFacts, existingFile(context.gitRoot ?? context.cwd, 'AGENTS.md'));
+  }
+  const maximumFacts = Math.max(0, 8 - skills.length);
+  const prioritizedFacts = [
+    ...projectFacts.slice(0, 5),
+    ...templateFacts.slice(0, 2),
+    ...projectFacts.slice(5),
+    ...templateFacts.slice(2)
+  ];
+  return prioritizedFacts.slice(0, maximumFacts)
+    .concat(skills.map((skill) => skill.path));
 }
 
 export function buildContext(options = {}) {
+  const intent = String(options.intent ?? '').trim();
   const context = resolveContext({
     cwd: options.cwd,
     projectId: options.project,
     templateId: options.template
   });
-  const role = inferRoleFromContext(context) ?? inferLocalRole(context.modulePath ?? context.gitRoot);
-  const skills = selectSkills({
-    intent: String(options.intent ?? ''),
-    role,
-    crossRepository: Boolean(options.cross)
-  });
-  const authorityBaseline = resolveAuthorityBaseline({
-    gitRoot: context.gitRoot,
-    systemArea: options.systemArea,
-    authorityChange: options.authorityChange
-  });
-  const projectAgents = existingFile(context.projectPath, context.project?.entrypoints?.agents);
-  const moduleAgents = existingFile(context.modulePath ?? context.gitRoot, 'AGENTS.md');
-  const templateAgents = existingFile(context.templatePath, context.template?.entrypoints?.agents);
-  const projectKnowledge = routedKnowledgeFiles(
-    context.modulePath ?? context.gitRoot,
-    '.ai/manifest.json',
-    '.ai',
-    options.intent
-  );
-  const templateKnowledge = routedKnowledgeFiles(
-    context.templatePath,
-    context.template?.knowledge?.manifest,
-    context.template?.knowledge?.root,
-    options.intent
-  );
-  const contextCandidates = [
-    projectAgents && { kind: 'project-rule', reference: projectAgents },
-    moduleAgents && {
-      kind: path.resolve(moduleAgents) === path.resolve(context.gitRoot, 'AGENTS.md')
-        ? 'root-agents'
-        : 'project-rule',
-      reference: moduleAgents
-    },
-    templateAgents && { kind: 'template-rule', reference: templateAgents, relevant: true },
-    authorityBaseline?.path && { kind: 'project-rule', reference: authorityBaseline.path },
-    ...projectKnowledge.map((reference) => ({
-      kind: 'project-fact',
-      reference,
-      relevant: true
-    })),
-    ...templateKnowledge.map((reference) => ({
-      kind: 'template-fact',
-      reference,
-      relevant: true
-    })),
-    ...skills.map((skill) => ({
-      kind: 'skill',
-      reference: path.join(SYSTEM_ROOT, skill.path),
-      skillId: skill.name,
-      skillCategory: skill.name === 'knowledge' ? 'knowledge-governance' : '',
-      matched: true
-    }))
-  ].filter(Boolean);
-  const contextSelection = selectAlphaLiteContext({
-    candidates: contextCandidates,
-    knowledgeOperation: options.knowledgeOperation ?? 'none',
-    currentFingerprint: options.currentFingerprint,
-    previousFingerprint: options.previousFingerprint,
-    confidence: 'actual'
-  });
-  const selectedSkillIds = new Set(contextSelection.selectedSkills);
-  const selectedSkills = skills.filter((skill) => selectedSkillIds.has(skill.name));
-  const filesToRead = contextSelection.include
-    .filter((item) => item.kind !== 'skill')
-    .map((item) => item.reference)
-    .filter((filePath) => fs.existsSync(filePath));
-  const alphaLitePolicy = loadAlphaLitePolicy(ALPHA_LITE_POLICY_PATH);
-  const classification = classifyAlphaLiteTask(options.alphaLiteInput ?? {
-    writeTask: false,
-    repositoryFactsRequired: true
-  }, alphaLitePolicy);
-
+  const role = inferRole(context, intent);
+  const skills = selectSkills(role, intent);
+  const filesToRead = contextFiles(context, skills, intent);
   return {
     context: publicContext(context),
-    intent: options.intent ?? '',
+    intent,
     role,
-    authorityBaseline,
-    skills: selectedSkills.map((skill) => ({
-      ...skill,
-      absolutePath: path.join(SYSTEM_ROOT, skill.path)
-    })),
-    filesToRead: [...new Set(filesToRead)],
-    alphaLite: {
-      policyId: alphaLitePolicy.policyId,
-      mode: alphaLitePolicy.mode,
-      classification,
-      contextSelection
-    },
+    skills,
+    filesToRead,
     next: [
-      '读取 filesToRead 中存在的入口',
-      '检查目标代码、直接调用方、配置和测试',
-      '只读取 20-能力模块 中本次实际需要的 Skill',
-      '制定最小修改和验证方案'
+      '按顺序读取 filesToRead 中存在的入口',
+      '只读取目标代码、直接配置和相关验证',
+      '项目事实与模板或经验冲突时，以项目事实为准'
     ]
   };
 }

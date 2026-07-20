@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from './lib/args.mjs';
 import { buildContext } from './lib/context-builder.mjs';
 import {
@@ -15,6 +16,7 @@ import {
 } from './lib/task-record.mjs';
 
 const args = parseArgs(process.argv.slice(2));
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const actionAliases = new Map([
   ['prepare', '准备'],
   ['stage', '阶段'],
@@ -73,7 +75,7 @@ function runChecks(task, requestedProfile) {
     };
   }
   const commandArgs = [
-    path.join(import.meta.dirname, 'run-checks.mjs'),
+    path.join(SCRIPT_DIR, 'run-checks.mjs'),
     '--cwd', task.cwd,
     '--profile', requestedProfile,
     '--execute'
@@ -99,6 +101,7 @@ function runChecks(task, requestedProfile) {
     status: output?.ok === true && execution.status === 0 ? 'passed' : 'failed',
     profile: requestedProfile,
     results: compactChecks(output),
+    changedFiles: Array.isArray(output?.changedFiles) ? output.changedFiles : [],
     failure: execution.error?.message ?? execution.stderr?.trim() ?? null
   };
 }
@@ -117,6 +120,96 @@ function changedFilesFile(value) {
 
 function print(value) {
   console.log(JSON.stringify(value, null, 2));
+}
+
+function statusText(value) {
+  return {
+    passed: '通过',
+    failed: '失败',
+    skipped: '未执行',
+    unavailable: '不可用'
+  }[value] ?? value;
+}
+
+function profileText(value) {
+  return { fast: '轻量', standard: '标准', full: '完整', release: '发布' }[value] ?? value;
+}
+
+function chineseTimings(timings) {
+  if (!timings) {
+    return null;
+  }
+  return {
+    '项目与模板定位': timings.contextLookup,
+    '需求理解': timings.requirementUnderstanding,
+    '加载能力': timings.capabilityLoading,
+    '编码': timings.coding,
+    '验证': timings.verification,
+    '等待验收': timings.waitingForAcceptance,
+    '总计': timings.total
+  };
+}
+
+function compactTask(result) {
+  const task = result.task;
+  return {
+    '任务编号': task.taskId,
+    '状态': task.status,
+    '项目': task.context.projectId,
+    '模块': task.context.moduleId,
+    '模板': task.context.templateId,
+    '能力': task.context.skills.map((item) => item.name),
+    '需读取': task.context.filesToRead,
+    '当前阶段': task.currentStage?.name ?? null,
+    '交付次数': task.deliveryCount,
+    '返工次数': task.reworkCount,
+    '一次通过': task.firstPass,
+    '阶段耗时毫秒': chineseTimings(task.timingsMs),
+    '记录文件': result.filePath
+  };
+}
+
+function compactDelivery(result) {
+  return {
+    ...compactTask(result),
+    '验证状态': statusText(result.delivery.checkStatus),
+    '验证档位': profileText(result.delivery.checkProfile),
+    '验证耗时毫秒': result.delivery.checkDurationMs,
+    '修改文件数量': result.delivery.changedFiles.length,
+    '残留风险': result.delivery.residualRisk
+  };
+}
+
+function chineseReport(report) {
+  const stageNames = {
+    contextLookup: '项目与模板定位',
+    requirementUnderstanding: '需求理解',
+    capabilityLoading: '加载能力',
+    coding: '编码',
+    verification: '验证',
+    waitingForAcceptance: '等待验收'
+  };
+  return {
+    '生成时间': report.generatedAt,
+    '任务总数': report.taskCount,
+    '进行中': report.activeCount,
+    '已验收': report.acceptedCount,
+    '已取消': report.cancelledCount,
+    '一次通过数量': report.firstPassCount,
+    '一次通过率': report.firstPassRate,
+    '发生返工的任务': report.reworkTaskCount,
+    '执行自动验证的任务': report.verificationExecutedCount,
+    '平均总耗时毫秒': report.averageTotalMs,
+    '中位总耗时毫秒': report.medianTotalMs,
+    '阶段平均耗时毫秒': Object.fromEntries(Object.entries(report.averageStageMs)
+      .map(([name, value]) => [stageNames[name] ?? name, value])),
+    '当前最慢阶段': report.bottleneck
+      ? {
+        '阶段': stageNames[report.bottleneck.stage] ?? report.bottleneck.stage,
+        '平均耗时毫秒': report.bottleneck.averageMs
+      }
+      : null
+  };
 }
 
 function help() {
@@ -146,7 +239,7 @@ try {
       intent,
       cross: Boolean(args.cross)
     });
-    print(createTaskRecord({
+    print(compactTask(createTaskRecord({
       stateRoot: args['state-root'],
       summary: intent,
       cwd,
@@ -155,13 +248,13 @@ try {
       contextLookupMs: Date.now() - contextStartedAt,
       startedAt,
       preparedAt: new Date()
-    }));
+    })));
   } else if (action === '阶段') {
-    print(moveTaskStage({
+    print(compactTask(moveTaskStage({
       stateRoot: args['state-root'],
       taskId: required('task-id'),
       name: required('name')
-    }));
+    })));
   } else if (action === '交付') {
     const current = showTask({
       stateRoot: args['state-root'],
@@ -173,35 +266,50 @@ try {
       stateRoot: args['state-root'],
       taskId: current.taskId,
       check,
-      changedFiles: changedFilesFile(args['changed-files-file']),
+      changedFiles: args['changed-files-file']
+        ? changedFilesFile(args['changed-files-file'])
+        : check.changedFiles,
       note: args.note,
       residualRisk: args.risk,
       knowledgeCandidate: args['knowledge-candidate']
     });
-    print(result);
+    print(compactDelivery(result));
     if (check.status === 'failed') {
       process.exitCode = 1;
     }
   } else if (action === '验收') {
     const decision = required('decision');
-    print(acceptTask({
+    print(compactTask(acceptTask({
       stateRoot: args['state-root'],
       taskId: required('task-id'),
       decision: decision === '通过' ? 'passed' : decision === '退回' ? 'rejected' : decision,
       note: args.note
-    }));
+    })));
   } else if (action === '查看') {
-    print(showTask({ stateRoot: args['state-root'], taskId: required('task-id') }));
+    print(compactTask(showTask({
+      stateRoot: args['state-root'],
+      taskId: required('task-id')
+    })));
   } else if (action === '列表') {
-    print(listActiveTasks({ stateRoot: args['state-root'] }));
+    const result = listActiveTasks({ stateRoot: args['state-root'] });
+    print({
+      '进行中数量': result.tasks.length,
+      '任务': result.tasks.map((task) => ({
+        '任务编号': task.taskId,
+        '状态': task.status,
+        '摘要': task.summary,
+        '当前阶段': task.currentStage?.name ?? null,
+        '开始时间': task.startedAt
+      }))
+    });
   } else if (action === '汇总') {
-    print(taskReport({ stateRoot: args['state-root'] }));
+    print(chineseReport(taskReport({ stateRoot: args['state-root'] })));
   } else if (action === '取消') {
-    print(cancelTask({
+    print(compactTask(cancelTask({
       stateRoot: args['state-root'],
       taskId: required('task-id'),
       note: args.note
-    }));
+    })));
   } else {
     help();
   }

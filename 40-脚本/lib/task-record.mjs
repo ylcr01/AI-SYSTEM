@@ -209,6 +209,9 @@ export function moveTaskStage(options = {}) {
     closeCurrentStage(task, changedAt);
     task.currentStage = { name, startedAt: changedAt };
   }
+  if (task.status === '等待验收' && name === '编码') {
+    task.status = '需要修改';
+  }
   updateTimings(task, changedAt);
   writeTask(paths, task);
   return { task, filePath: taskPath(paths, task.taskId), stateRoot: paths.root };
@@ -254,6 +257,7 @@ export function recordDelivery(options = {}) {
     task.status = '等待验收';
     task.currentStage = null;
   }
+  task.reworkCount = Math.max(task.reworkCount, task.deliveryCount - 1);
   updateTimings(task, checkFinishedAt);
   writeTask(paths, task);
   return { task, delivery, filePath: taskPath(paths, task.taskId), stateRoot: paths.root };

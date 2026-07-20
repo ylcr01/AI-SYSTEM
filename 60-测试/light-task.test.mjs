@@ -47,6 +47,10 @@ test('任务可从准备、阶段、交付走到用户验收', (t) => {
   assert.equal(created.task.context.projectId, 'sample');
   assert.equal(created.task.context.templateId, 'web-template');
 
+  const activeReport = taskReport({ stateRoot });
+  assert.equal(activeReport.taskCount, 1);
+  assert.equal(activeReport.activeCount, 1);
+
   moveTaskStage({
     stateRoot,
     taskId: created.task.taskId,

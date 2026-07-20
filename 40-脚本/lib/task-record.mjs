@@ -351,7 +351,7 @@ export function taskReport(options = {}) {
     .sort((left, right) => right[1] - left[1])[0] ?? null;
   return {
     generatedAt: new Date().toISOString(),
-    taskCount: history.length,
+    taskCount: history.length + active.length,
     activeCount: active.length,
     acceptedCount: accepted.length,
     cancelledCount: history.filter((task) => task.status === '已取消').length,

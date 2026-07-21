@@ -17,7 +17,7 @@ const INTENT_SKILLS = [
   { name: 'clarify-requirements', pattern: /需求|澄清|确认范围|验收标准|requirement/i },
   { name: 'design-ui', pattern: /界面|交互|页面|表单|表格|弹窗|\bui\b|\bux\b/i },
   { name: 'integrate-systems', pattern: /联调|集成|接口契约|跨仓|对接|integration/i },
-  { name: 'operate-environments', pattern: /环境|部署|发布|运行服务|日志|运维|deploy|runtime/i },
+  { name: 'operate-environments', pattern: /环境|部署|发布|运行服务|日志|运维|容器|网关|反向代理|docker|nginx|deploy|runtime/i },
   { name: 'curate-knowledge', pattern: /经验|知识|提炼|晋升|归档|去重|knowledge/i }
 ];
 
@@ -122,6 +122,27 @@ function routedFiles(base, manifestPath, intent) {
   return results;
 }
 
+function skillSampleFiles(skills, intent) {
+  const results = [];
+  for (const skill of skills) {
+    const sampleRoot = path.join(path.dirname(skill.path), '样板');
+    const manifestPath = path.join(sampleRoot, '索引.json');
+    for (const filePath of routedFiles(sampleRoot, manifestPath, intent).slice(0, 2)) {
+      addFile(results, filePath);
+    }
+  }
+  return results.slice(0, 2);
+}
+
+function universalKnowledgeFiles(intent) {
+  const knowledgeRoot = path.join(SYSTEM_ROOT, '30-知识库');
+  return routedFiles(
+    knowledgeRoot,
+    path.join(knowledgeRoot, '索引.json'),
+    intent
+  ).slice(0, 1);
+}
+
 function contextFiles(context, skills, intent) {
   const projectFacts = [];
   const templateFacts = [];
@@ -129,10 +150,15 @@ function contextFiles(context, skills, intent) {
   const moduleBase = context.modulePath ?? null;
 
   addFile(projectFacts, existingFile(projectBase, context.project?.entrypoints?.agents));
+  const projectManifest = existingFile(projectBase, '.ai/manifest.json');
+  addFile(projectFacts, projectManifest);
   addFile(projectFacts, existingFile(moduleBase, 'AGENTS.md'));
   const moduleManifest = existingFile(moduleBase, '.ai/manifest.json');
   addFile(projectFacts, moduleManifest);
   for (const filePath of routedFiles(moduleBase, moduleManifest, intent).slice(0, 2)) {
+    addFile(projectFacts, filePath);
+  }
+  for (const filePath of routedFiles(projectBase, projectManifest, intent).slice(0, 2)) {
     addFile(projectFacts, filePath);
   }
   addFile(projectFacts, existingFile(projectBase, context.project?.entrypoints?.docs));
@@ -160,6 +186,8 @@ function contextFiles(context, skills, intent) {
   if (projectFacts.length === 0 && templateFacts.length === 0) {
     addFile(projectFacts, existingFile(context.gitRoot ?? context.cwd, 'AGENTS.md'));
   }
+  const sampleFiles = skillSampleFiles(skills, intent);
+  const universalFiles = universalKnowledgeFiles(intent);
   const maximumFacts = Math.max(0, 10 - skills.length);
   const prioritizedFacts = [
     ...projectFacts.slice(0, 3),
@@ -169,27 +197,41 @@ function contextFiles(context, skills, intent) {
     ...projectFacts.slice(5),
     ...templateFacts.slice(3)
   ];
-  return prioritizedFacts.slice(0, maximumFacts)
+  const files = prioritizedFacts.slice(0, maximumFacts)
     .concat(skills.map((skill) => skill.path));
+  for (const filePath of [...sampleFiles, ...universalFiles]) {
+    if (files.length >= 10) {
+      break;
+    }
+    addFile(files, filePath);
+  }
+  return files;
 }
 
-function relevantExperience(context, intent, stateRoot) {
+function relevantExperience(context, intent) {
   const projectId = context.project?.id ?? null;
   if (!projectId || !/^[a-z0-9][a-z0-9-]*$/.test(projectId) || !intent) {
     return [];
   }
-  const root = path.resolve(stateRoot ?? path.join(SYSTEM_ROOT, '80-运行记录'));
-  const filePath = path.join(root, '项目候选', projectId + '.jsonl');
-  if (!fs.existsSync(filePath)) {
+  const projectRoot = context.projectPath ?? null;
+  const candidateRoot = projectRoot
+    ? path.join(projectRoot, '.ai', '30-经验', '10-候选')
+    : null;
+  if (!candidateRoot
+    || !fs.existsSync(candidateRoot)
+    || !fs.statSync(candidateRoot).isDirectory()) {
     return [];
   }
   const normalizedIntent = intent.toLowerCase();
-  return fs.readFileSync(filePath, 'utf8').split(/\r?\n/)
-    .filter(Boolean)
+  return fs.readdirSync(candidateRoot, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+    .map((entry) => entry.name)
+    .sort()
     .slice(-100)
-    .flatMap((line) => {
+    .flatMap((name) => {
       try {
-        return [JSON.parse(line)];
+        const filePath = existingFile(candidateRoot, name, candidateRoot);
+        return filePath ? [JSON.parse(fs.readFileSync(filePath, 'utf8'))] : [];
       } catch {
         return [];
       }
@@ -225,7 +267,11 @@ export function buildContext(options = {}) {
   role = inferRole(context, intent);
   const skills = selectSkills(role, intent);
   const filesToRead = contextFiles(context, skills, intent);
-  const experienceCandidates = relevantExperience(context, intent, options.stateRoot);
+  const experienceCandidates = relevantExperience(context, intent);
+  const universalCandidateRoot = path.join(SYSTEM_ROOT, '30-知识库', '10-通用候选');
+  const hasUniversalCandidate = filesToRead.some((filePath) => (
+    pathContains(universalCandidateRoot, filePath)
+  ));
   return {
     context: publicContext(context),
     intent,
@@ -236,9 +282,9 @@ export function buildContext(options = {}) {
     next: [
       '按顺序读取 filesToRead 中存在的入口',
       '只读取目标代码、直接配置和相关验证',
-      '项目事实与模板或经验冲突时，以项目事实为准',
-      experienceCandidates.length > 0
-        ? '项目候选只能作为排查提示，使用前必须由当前代码和验证重新确认'
+      '项目事实与整项目底座或经验冲突时，以项目事实为准',
+      experienceCandidates.length > 0 || hasUniversalCandidate
+        ? '候选经验只能作为排查提示，使用前必须由当前代码和验证重新确认'
         : null
     ].filter(Boolean)
   };

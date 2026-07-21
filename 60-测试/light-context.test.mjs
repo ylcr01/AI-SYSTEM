@@ -25,22 +25,27 @@ test('显式项目不存在时失败，不按名称猜测身份', () => {
   );
 });
 
-test('项目根可确定唯一模块、模板、主能力和同项目候选', (t) => {
+test('项目根可确定唯一模块、模板、主能力和项目仓库候选', (t) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-light-context-'));
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
   const projectRoot = path.join(workspace, 'project');
   const moduleRoot = path.join(projectRoot, 'web');
   const templateRoot = path.join(workspace, 'template');
-  const stateRoot = path.join(workspace, 'state');
   fs.mkdirSync(path.join(moduleRoot, '.ai'), { recursive: true });
   fs.mkdirSync(path.join(templateRoot, '.ai'), { recursive: true });
-  fs.mkdirSync(path.join(stateRoot, '项目候选'), { recursive: true });
+  fs.mkdirSync(path.join(projectRoot, '.ai', '30-经验', '10-候选'), { recursive: true });
   fs.writeFileSync(path.join(projectRoot, 'AGENTS.md'), '# 项目入口\n');
   fs.writeFileSync(path.join(moduleRoot, 'AGENTS.md'), '# 模块入口\n');
   fs.writeFileSync(path.join(moduleRoot, '.ai', 'manifest.json'), JSON.stringify({ routes: [] }));
   fs.writeFileSync(path.join(templateRoot, 'AGENTS.md'), '# 模板入口\n');
   fs.writeFileSync(path.join(templateRoot, '.ai', 'manifest.json'), JSON.stringify({ routes: [] }));
-  fs.writeFileSync(path.join(stateRoot, '项目候选', 'sample.jsonl'), JSON.stringify({
+  fs.writeFileSync(path.join(
+    projectRoot,
+    '.ai',
+    '30-经验',
+    '10-候选',
+    'task-20260721000000000-1234abcd.json'
+  ), JSON.stringify({
     status: 'candidate',
     scope: 'project',
     projectId: 'sample',
@@ -49,7 +54,7 @@ test('项目根可确定唯一模块、模板、主能力和同项目候选', (t
     keywords: ['表格'],
     sourceTaskId: 'task-20260721000000000-1234abcd',
     verification: ['target-check']
-  }) + '\n');
+  }, null, 2) + '\n');
   assert.equal(spawnSync('git', ['init', projectRoot], { encoding: 'utf8' }).status, 0);
   assert.equal(spawnSync('git', [
     '-C', projectRoot, 'remote', 'add', 'origin', 'https://example.com/sample/project.git'
@@ -102,8 +107,7 @@ test('项目根可确定唯一模块、模板、主能力和同项目候选', (t
   const result = buildContext({
     cwd: projectRoot,
     intent: '澄清表格页面需求并实现前端修复',
-    registry,
-    stateRoot
+    registry
   });
   assert.equal(result.context.project.id, 'sample');
   assert.equal(result.context.module.id, 'sample-web');
@@ -115,13 +119,28 @@ test('项目根可确定唯一模块、模板、主能力和同项目候选', (t
   assert.ok(result.filesToRead.includes(fs.realpathSync.native(
     path.join(templateRoot, '.ai', 'manifest.json')
   )));
+  assert.ok(result.filesToRead.includes(path.join(
+    SYSTEM_ROOT,
+    '20-能力模块',
+    'develop-web',
+    '样板',
+    '10-页面实现.md'
+  )));
+  assert.ok(result.filesToRead.includes(path.join(
+    SYSTEM_ROOT,
+    '30-知识库',
+    '10-通用候选',
+    '10-任务理解与根因确认.md'
+  )));
+  assert.equal(result.filesToRead.some((filePath) => (
+    filePath.includes(path.join('develop-app', '样板'))
+  )), false);
   assert.equal(result.experienceCandidates.length, 1);
 
   const mismatchedRole = buildContext({
     cwd: projectRoot,
     intent: '修复服务端接口实现',
-    registry,
-    stateRoot
+    registry
   });
   assert.equal(mismatchedRole.context.module, undefined);
   assert.equal(mismatchedRole.context.moduleCandidates[0].id, 'sample-web');

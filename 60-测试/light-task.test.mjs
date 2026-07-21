@@ -23,12 +23,12 @@ function tempState(t) {
   return directory;
 }
 
-function context() {
+function context(projectRoot) {
   return {
     context: {
       kind: 'project-module',
-      gitRoot: 'D:\\project',
-      project: { id: 'sample' },
+      gitRoot: projectRoot,
+      project: { id: 'sample', path: projectRoot },
       module: { id: 'sample-web', role: 'web' },
       template: { id: 'web-template' }
     },
@@ -39,16 +39,18 @@ function context() {
 
 test('任务可从准备、阶段、交付走到用户验收', (t) => {
   const stateRoot = tempState(t);
+  const projectRoot = path.join(stateRoot, 'project');
+  fs.mkdirSync(projectRoot);
   const created = createTaskRecord({
     stateRoot,
     taskId: 'task-20260720000000000-1234abcd',
     summary: '实现一个轻量功能',
     cwd: stateRoot,
-    context: context(),
+    context: context(projectRoot),
     acceptanceCriteria: '功能完成且目标检查通过',
     authorizedScope: 'D:\\project',
     baseline: {
-      gitRoot: 'D:\\project',
+      gitRoot: projectRoot,
       head: '1234567890123456789012345678901234567890',
       files: []
     },
@@ -130,8 +132,17 @@ test('任务可从准备、阶段、交付走到用户验收', (t) => {
   const usage = usageReport({ stateRoot });
   assert.equal(usage.acceptedTaskCount, 1);
   assert.equal(usage.candidateCount, 1);
-  const candidateFile = path.join(stateRoot, '项目候选', 'sample.jsonl');
+  const candidateFile = path.join(
+    projectRoot,
+    '.ai',
+    '30-经验',
+    '10-候选',
+    created.task.taskId + '.json'
+  );
   assert.equal(fs.existsSync(candidateFile), true);
+  assert.equal(JSON.parse(fs.readFileSync(candidateFile, 'utf8')).projectId, 'sample');
+  assert.equal(accepted.candidateFile, candidateFile);
+  assert.equal(fs.existsSync(path.join(stateRoot, '项目候选')), false);
 });
 
 test('验证失败和用户退回都会形成返工事实', (t) => {
@@ -142,7 +153,7 @@ test('验证失败和用户退回都会形成返工事实', (t) => {
     taskId,
     summary: '修复问题',
     cwd: stateRoot,
-    context: context(),
+    context: context(stateRoot),
     startedAt: '2026-07-20T00:00:00.000Z',
     preparedAt: '2026-07-20T00:00:00.500Z'
   });

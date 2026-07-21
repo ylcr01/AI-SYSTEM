@@ -23,8 +23,9 @@ test('系统自检确认轻量内核和必要骨架完整', () => {
   assert.ok(output.scripts <= 5);
   assert.ok(output.libraries <= 5);
   assert.equal(output.tests, 5);
-  assert.equal(output.knowledgeLayers, 6);
-  assert.equal(output.runtimeLayers, 2);
+  assert.equal(output.knowledgeLayers, 2);
+  assert.equal(output.runtimeLayers, 1);
+  assert.equal(output.sampleLibraries, 5);
   assert.equal(output.requiredSkills, 8);
 });
 

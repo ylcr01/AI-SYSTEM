@@ -9,7 +9,9 @@ const REQUIRED_FILES = [
   'package.json',
   '10-注册表/projects.json',
   '10-注册表/templates.json',
+  '20-能力模块/README.md',
   '30-知识库/README.md',
+  '30-知识库/索引.json',
   '40-脚本/build-context.mjs',
   '40-脚本/task.mjs',
   '40-脚本/run-checks.mjs',
@@ -21,8 +23,7 @@ const REQUIRED_FILES = [
   '70-文档/50-经验提炼与减重.md',
   '70-文档/60-维护与清理.md',
   '80-运行记录/README.md',
-  '80-运行记录/进行中/.gitkeep',
-  '80-运行记录/项目候选/.gitkeep'
+  '80-运行记录/进行中/.gitkeep'
 ];
 
 const REQUIRED_SKILLS = [
@@ -37,17 +38,20 @@ const REQUIRED_SKILLS = [
 ];
 
 const REQUIRED_KNOWLEDGE_DIRECTORIES = [
-  '30-知识库/10-项目经验/10-候选',
-  '30-知识库/10-项目经验/20-已验证',
-  '30-知识库/20-模板经验/10-候选',
-  '30-知识库/20-模板经验/20-已验证',
-  '30-知识库/30-通用经验/10-候选',
-  '30-知识库/30-通用经验/20-已验证'
+  '30-知识库/10-通用候选',
+  '30-知识库/20-通用已验证'
 ];
 
 const REQUIRED_RUNTIME_DIRECTORIES = [
-  '80-运行记录/进行中',
-  '80-运行记录/项目候选'
+  '80-运行记录/进行中'
+];
+
+const REQUIRED_SAMPLE_SKILLS = [
+  'design-ui',
+  'develop-app',
+  'develop-server',
+  'develop-web',
+  'operate-environments'
 ];
 
 const REMOVED_PATHS = [
@@ -55,10 +59,14 @@ const REMOVED_PATHS = [
   '30-知识库/10-通用知识',
   '30-知识库/20-候选经验',
   '30-知识库/30-知识索引',
+  '30-知识库/10-项目经验',
+  '30-知识库/20-模板经验',
+  '30-知识库/30-通用经验',
   '40-脚本/task-lifecycle.mjs',
   '70-文档/10-系统目标与边界.md',
   '70-文档/30-日常任务使用.md',
   '70-文档/70-轻量化执行方案.md',
+  '80-运行记录/项目候选',
   '80-运行状态',
   '90-报告'
 ];
@@ -80,6 +88,34 @@ function readJson(relativePath) {
   }
 }
 
+function validateRoutedIndex(relativeIndex, contentRoot, label) {
+  const index = readJson(relativeIndex);
+  if (index?.schemaVersion !== 1 || !Array.isArray(index?.routes)) {
+    addError(relativeIndex, label + '索引结构无效');
+    return;
+  }
+  for (const [routeIndex, route] of index.routes.entries()) {
+    if (!Array.isArray(route?.keywords) || route.keywords.length === 0
+      || !route.keywords.every((item) => typeof item === 'string' && item.trim())
+      || !Array.isArray(route?.read) || route.read.length === 0
+      || !route.read.every((item) => typeof item === 'string' && item.trim())) {
+      addError(relativeIndex, 'routes[' + routeIndex + '] 必须包含关键词和读取文件');
+      continue;
+    }
+    for (const relativePath of route.read) {
+      const contentPath = path.resolve(contentRoot, relativePath);
+      const withinRoot = path.relative(contentRoot, contentPath);
+      if (path.isAbsolute(withinRoot)
+        || withinRoot === '..'
+        || withinRoot.startsWith('..' + path.sep)
+        || !fs.existsSync(contentPath)
+        || !fs.statSync(contentPath).isFile()) {
+        addError(relativeIndex, label + '文件不存在或越出所属目录: ' + relativePath);
+      }
+    }
+  }
+}
+
 for (const relativePath of REQUIRED_FILES) {
   if (!fs.existsSync(path.join(SYSTEM_ROOT, relativePath))) {
     addError(relativePath, '缺少轻量内核文件');
@@ -94,6 +130,12 @@ for (const relativePath of REQUIRED_KNOWLEDGE_DIRECTORIES) {
     addError(relativePath, '缺少可提交的知识库层级占位');
   }
 }
+
+validateRoutedIndex(
+  '30-知识库/索引.json',
+  path.join(SYSTEM_ROOT, '30-知识库'),
+  '通用经验'
+);
 
 for (const relativePath of REQUIRED_RUNTIME_DIRECTORIES) {
   const directoryPath = path.join(SYSTEM_ROOT, relativePath);
@@ -164,6 +206,12 @@ for (const skillName of REQUIRED_SKILLS) {
   }
 }
 
+for (const skillName of REQUIRED_SAMPLE_SKILLS) {
+  const relativeIndex = '20-能力模块/' + skillName + '/样板/索引.json';
+  const sampleRoot = path.join(skillsRoot, skillName, '样板');
+  validateRoutedIndex(relativeIndex, sampleRoot, '实现样板');
+}
+
 const result = {
   ok: errors.length === 0,
   scripts: fs.readdirSync(path.join(SYSTEM_ROOT, '40-脚本'), { withFileTypes: true })
@@ -174,6 +222,7 @@ const result = {
     .filter((name) => name.endsWith('.test.mjs')).length,
   knowledgeLayers: REQUIRED_KNOWLEDGE_DIRECTORIES.length,
   runtimeLayers: REQUIRED_RUNTIME_DIRECTORIES.length,
+  sampleLibraries: REQUIRED_SAMPLE_SKILLS.length,
   skills: skills.length,
   requiredSkills: REQUIRED_SKILLS.length,
   templates: registry?.templates?.templates?.length ?? 0,

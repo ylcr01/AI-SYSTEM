@@ -41,9 +41,33 @@ function statePaths(stateRoot) {
     root,
     active: path.join(root, '进行中'),
     pending: path.join(root, '.pending'),
-    history: path.join(root, '历史.jsonl'),
-    candidates: path.join(root, '项目候选')
+    history: path.join(root, '历史.jsonl')
   };
+}
+
+function comparablePath(value) {
+  let current = path.resolve(value);
+  const suffix = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    suffix.unshift(path.basename(current));
+    current = parent;
+  }
+  try {
+    current = fs.realpathSync.native(current);
+  } catch {
+    // 无法解析时继续使用规范化后的绝对路径。
+  }
+  return path.join(current, ...suffix);
+}
+
+function pathContains(parentPath, childPath) {
+  const relative = path.relative(comparablePath(parentPath), comparablePath(childPath));
+  return relative === ''
+    || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep));
 }
 
 function taskPath(paths, taskId) {
@@ -86,6 +110,9 @@ function compactContext(result = {}) {
     branch: context.branch ?? null,
     head: context.head ?? null,
     projectId: context.project?.id ?? null,
+    projectPath: typeof context.project?.path === 'string'
+      ? path.resolve(context.project.path)
+      : null,
     moduleId: context.module?.id ?? null,
     templateId: context.template?.id ?? null,
     role: context.module?.role ?? context.template?.role ?? result.role ?? null,
@@ -182,21 +209,47 @@ function historyRows(paths) {
     });
 }
 
+function writeProjectCandidate(task) {
+  if (!PROJECT_ID_PATTERN.test(task.knowledgeCandidate.projectId)) {
+    throw new Error('经验候选的项目编号无效');
+  }
+  const projectRoot = task.context.projectPath;
+  if (!projectRoot || !fs.existsSync(projectRoot) || !fs.statSync(projectRoot).isDirectory()) {
+    throw new Error('无法确定经验候选所属的项目仓库');
+  }
+  if (task.context.gitRoot && !pathContains(task.context.gitRoot, projectRoot)) {
+    throw new Error('项目经验目录不在已确认的项目仓库内');
+  }
+  const candidateRoot = path.join(projectRoot, '.ai', '30-经验', '10-候选');
+  if (!pathContains(projectRoot, candidateRoot)) {
+    throw new Error('项目经验目录越出项目仓库');
+  }
+  const filePath = path.join(candidateRoot, task.taskId + '.json');
+  const content = JSON.stringify(task.knowledgeCandidate, null, 2) + '\n';
+  if (fs.existsSync(filePath)) {
+    if (fs.readFileSync(filePath, 'utf8') !== content) {
+      throw new Error('同一来源任务已经存在内容不同的项目候选');
+    }
+    return filePath;
+  }
+  const pendingRoot = path.join(candidateRoot, '.pending');
+  atomicWriteFile(filePath, content, pendingRoot, { replace: false });
+  try {
+    fs.rmdirSync(pendingRoot);
+  } catch {
+    // 并发写入或残留临时文件不影响已经发布的候选。
+  }
+  return filePath;
+}
+
 function archiveTask(paths, task) {
+  const candidateFile = task.status === '已验收' && task.knowledgeCandidate?.projectId
+    ? writeProjectCandidate(task)
+    : null;
   fs.mkdirSync(paths.root, { recursive: true });
   fs.appendFileSync(paths.history, JSON.stringify(task) + '\n', 'utf8');
-  if (task.status === '已验收' && task.knowledgeCandidate?.projectId) {
-    if (!PROJECT_ID_PATTERN.test(task.knowledgeCandidate.projectId)) {
-      throw new Error('经验候选的项目编号无效');
-    }
-    fs.mkdirSync(paths.candidates, { recursive: true });
-    fs.appendFileSync(
-      path.join(paths.candidates, task.knowledgeCandidate.projectId + '.jsonl'),
-      JSON.stringify(task.knowledgeCandidate) + '\n',
-      'utf8'
-    );
-  }
   fs.rmSync(taskPath(paths, task.taskId));
+  return candidateFile;
 }
 
 function knowledgeCandidate(task, delivery, options) {
@@ -209,6 +262,9 @@ function knowledgeCandidate(task, delivery, options) {
   }
   if (!task.context.projectId) {
     throw new Error('经验候选必须先归属到已登记项目');
+  }
+  if (!task.context.projectPath) {
+    throw new Error('经验候选必须能够写回对应项目仓库');
   }
   const keywords = Array.isArray(options.knowledgeKeywords)
     ? [...new Set(options.knowledgeKeywords.map((item) => String(item).trim()).filter(Boolean))]
@@ -395,8 +451,8 @@ export function acceptTask(options = {}) {
   task.finishedAt = decidedAt;
   task.firstPass = task.deliveryCount === 1 && task.userRejectCount === 0;
   updateTimings(task, decidedAt);
-  archiveTask(paths, task);
-  return { task, filePath: null, stateRoot: paths.root };
+  const candidateFile = archiveTask(paths, task);
+  return { task, filePath: null, candidateFile, stateRoot: paths.root };
 }
 
 export function cancelTask(options = {}) {

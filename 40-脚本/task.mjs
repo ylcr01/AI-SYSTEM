@@ -288,7 +288,7 @@ function chineseTimings(timings) {
     return null;
   }
   return {
-    '项目与模板定位': timings.contextLookup,
+    '项目与底座定位': timings.contextLookup,
     '需求理解': timings.requirementUnderstanding,
     '加载能力': timings.capabilityLoading,
     '编码': timings.coding,
@@ -300,12 +300,12 @@ function chineseTimings(timings) {
 
 function compactTask(result) {
   const task = result.task;
-  return {
+  const output = {
     '任务编号': task.taskId,
     '状态': task.status,
     '项目': task.context.projectId,
     '模块': task.context.moduleId,
-    '模板': task.context.templateId,
+    '整项目底座': task.context.templateId,
     '能力': task.context.skills.map((item) => item.name),
     '验收要求': task.acceptanceCriteria ?? null,
     '授权路径': task.authorizedScope ?? null,
@@ -318,6 +318,10 @@ function compactTask(result) {
     '阶段耗时毫秒': chineseTimings(task.timingsMs),
     '记录文件': result.filePath
   };
+  if (Object.hasOwn(result, 'candidateFile')) {
+    output['项目候选写入'] = result.candidateFile;
+  }
+  return output;
 }
 
 function compactDelivery(result) {
@@ -334,7 +338,7 @@ function compactDelivery(result) {
 
 function chineseReport(report) {
   const stageNames = {
-    contextLookup: '项目与模板定位',
+    contextLookup: '项目与底座定位',
     requirementUnderstanding: '需求理解',
     capabilityLoading: '加载能力',
     coding: '编码',
@@ -397,7 +401,7 @@ function help() {
   node ./40-脚本/task.mjs 取消 --task-id <编号> [--note <原因>]
 
 准备时可追加 --acceptance <验收要求> 和 --scope <授权路径>；授权路径必须位于项目仓库内。
-形成项目候选时，交付命令必须同时提供 --knowledge-candidate、--knowledge-root-cause 和 --knowledge-keywords。
+形成项目候选时，交付命令必须同时提供 --knowledge-candidate、--knowledge-root-cause 和 --knowledge-keywords；用户验收后候选写入对应项目仓库。
 
 说明：阶段计时是任务边界时间，不声称能测量模型内部思考。未标记的阶段保持未记录。`);
 }
@@ -412,8 +416,7 @@ try {
       cwd,
       project: args.project,
       template: args.template,
-      intent,
-      stateRoot: args['state-root']
+      intent
     });
     const taskCwd = context.context.module?.path ?? cwd;
     const authorizedScope = resolveAuthorizedScope(

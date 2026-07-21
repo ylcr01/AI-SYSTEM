@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "routes": [
+    {
+      "keywords": ["容器", "镜像", "docker", "dockerfile", "compose"],
+      "read": ["10-容器构建.md"]
+    },
+    {
+      "keywords": ["网关", "反向代理", "nginx", "静态资源", "证书"],
+      "read": ["20-网关配置.md"]
+    }
+  ]
+}

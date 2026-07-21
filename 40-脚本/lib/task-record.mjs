@@ -5,6 +5,7 @@ import { atomicWriteFile } from './atomic-file.mjs';
 import { SYSTEM_ROOT } from './registry.mjs';
 
 const TASK_ID_PATTERN = /^task-[0-9]{17}-[a-f0-9]{8}$/;
+const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 const STAGE_NAMES = new Set(['需求理解', '加载能力', '编码']);
 const TERMINAL_STATUSES = new Set(['已验收', '已取消']);
 
@@ -40,7 +41,8 @@ function statePaths(stateRoot) {
     root,
     active: path.join(root, '进行中'),
     pending: path.join(root, '.pending'),
-    history: path.join(root, '历史.jsonl')
+    history: path.join(root, '历史.jsonl'),
+    candidates: path.join(root, '项目候选')
   };
 }
 
@@ -90,6 +92,46 @@ function compactContext(result = {}) {
     filesToRead: Array.isArray(result.filesToRead) ? result.filesToRead : [],
     skills: Array.isArray(result.skills)
       ? result.skills.map((item) => ({ name: item.name, path: item.path }))
+      : [],
+    experienceCandidates: Array.isArray(result.experienceCandidates)
+      ? result.experienceCandidates.map((item) => ({
+        sourceTaskId: item.sourceTaskId,
+        summary: item.summary,
+        rootCause: item.rootCause,
+        keywords: item.keywords
+      }))
+      : []
+  };
+}
+
+function compactBaseline(value) {
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+  return {
+    gitRoot: typeof value.gitRoot === 'string' ? value.gitRoot : null,
+    head: typeof value.head === 'string' ? value.head : null,
+    files: Array.isArray(value.files)
+      ? value.files.map((item) => ({
+        path: String(item.path),
+        status: String(item.status ?? ''),
+        hash: typeof item.hash === 'string' ? item.hash : null
+      }))
+      : []
+  };
+}
+
+function compactEvidence(value) {
+  if (!value || typeof value !== 'object' || typeof value.fingerprint !== 'string') {
+    return null;
+  }
+  return {
+    fingerprint: value.fingerprint,
+    files: Array.isArray(value.files)
+      ? value.files.map((item) => ({
+        path: String(item.path),
+        hash: typeof item.hash === 'string' ? item.hash : null
+      }))
       : []
   };
 }
@@ -143,7 +185,53 @@ function historyRows(paths) {
 function archiveTask(paths, task) {
   fs.mkdirSync(paths.root, { recursive: true });
   fs.appendFileSync(paths.history, JSON.stringify(task) + '\n', 'utf8');
+  if (task.status === '已验收' && task.knowledgeCandidate?.projectId) {
+    if (!PROJECT_ID_PATTERN.test(task.knowledgeCandidate.projectId)) {
+      throw new Error('经验候选的项目编号无效');
+    }
+    fs.mkdirSync(paths.candidates, { recursive: true });
+    fs.appendFileSync(
+      path.join(paths.candidates, task.knowledgeCandidate.projectId + '.jsonl'),
+      JSON.stringify(task.knowledgeCandidate) + '\n',
+      'utf8'
+    );
+  }
   fs.rmSync(taskPath(paths, task.taskId));
+}
+
+function knowledgeCandidate(task, delivery, options) {
+  const summary = optionalText(options.knowledgeCandidate);
+  if (!summary) {
+    return null;
+  }
+  if (delivery.checkStatus !== 'passed') {
+    throw new Error('只有自动验证通过的交付才能形成经验候选');
+  }
+  if (!task.context.projectId) {
+    throw new Error('经验候选必须先归属到已登记项目');
+  }
+  const keywords = Array.isArray(options.knowledgeKeywords)
+    ? [...new Set(options.knowledgeKeywords.map((item) => String(item).trim()).filter(Boolean))]
+    : [];
+  if (keywords.length === 0) {
+    throw new Error('经验候选至少需要一个检索关键词');
+  }
+  return {
+    status: 'candidate',
+    scope: 'project',
+    projectId: task.context.projectId,
+    moduleId: task.context.moduleId,
+    templateId: task.context.templateId,
+    summary,
+    rootCause: requiredText(options.knowledgeRootCause, '候选根因'),
+    keywords: keywords.slice(0, 12),
+    sourceTaskId: task.taskId,
+    sourceDelivery: delivery.number,
+    createdAt: delivery.deliveredAt,
+    verification: delivery.checks
+      .filter((check) => check.status === 0 && !check.error)
+      .map((check) => check.name)
+  };
 }
 
 function average(values) {
@@ -168,10 +256,12 @@ export function createTaskRecord(options = {}) {
   const startedAt = iso(options.startedAt ?? new Date());
   const preparedAt = iso(options.preparedAt ?? new Date());
   const task = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     taskId: options.taskId ?? createTaskId(new Date(preparedAt)),
     status: '进行中',
     summary: requiredText(options.summary, '任务摘要'),
+    acceptanceCriteria: optionalText(options.acceptanceCriteria),
+    authorizedScope: optionalText(options.authorizedScope),
     cwd: path.resolve(options.cwd ?? process.cwd()),
     checkProfile: String(options.checkProfile ?? 'light'),
     startedAt,
@@ -179,6 +269,7 @@ export function createTaskRecord(options = {}) {
     deliveredAt: null,
     finishedAt: null,
     context: compactContext(options.context),
+    baseline: compactBaseline(options.baseline),
     contextLookupMs: Math.max(0, Number(options.contextLookupMs ?? 0)),
     currentStage: { name: '需求理解', startedAt },
     stages: [],
@@ -228,6 +319,7 @@ export function recordDelivery(options = {}) {
     throw new Error('验证状态无效');
   }
   closeCurrentStage(task, checkStartedAt);
+  const evidence = compactEvidence(options.evidence);
   const delivery = {
     number: task.deliveryCount + 1,
     deliveredAt: checkFinishedAt,
@@ -238,11 +330,15 @@ export function recordDelivery(options = {}) {
       Number(check.durationMs ?? durationMs(checkStartedAt, checkFinishedAt))
     ),
     checks: Array.isArray(check.results) ? check.results : [],
-    changedFiles: Array.isArray(options.changedFiles) ? options.changedFiles : [],
+    changedFiles: evidence
+      ? evidence.files.map((item) => item.path)
+      : Array.isArray(options.changedFiles) ? options.changedFiles : [],
+    evidence,
     note: optionalText(options.note),
     residualRisk: optionalText(options.residualRisk),
-    knowledgeCandidate: optionalText(options.knowledgeCandidate)
+    knowledgeCandidate: null
   };
+  delivery.knowledgeCandidate = knowledgeCandidate(task, delivery, options);
   task.deliveries.push(delivery);
   task.deliveryCount = delivery.number;
   task.deliveredAt = checkFinishedAt;
@@ -274,6 +370,11 @@ export function acceptTask(options = {}) {
   const latest = task.deliveries.at(-1);
   if (!latest || !['passed', 'skipped'].includes(latest.checkStatus)) {
     throw new Error('只有已经交付且未被验证判定失败的任务才能验收');
+  }
+  if (decision === 'passed'
+    && latest.evidence?.fingerprint
+    && options.evidenceFingerprint !== latest.evidence.fingerprint) {
+    throw new Error('交付后的目标文件已经变化，必须重新验证和交付');
   }
   task.acceptanceWaitMs += durationMs(task.deliveredAt, decidedAt);
   task.acceptance = {
@@ -365,6 +466,60 @@ export function taskReport(options = {}) {
     medianTotalMs: median(accepted.map((task) => task.timingsMs?.total).filter(Number.isFinite)),
     averageStageMs,
     bottleneck: bottleneck ? { stage: bottleneck[0], averageMs: bottleneck[1] } : null,
+    stateRoot: paths.root
+  };
+}
+
+function usageEntries(counts) {
+  return [...counts.entries()]
+    .map(([name, value]) => ({ name, ...value }))
+    .sort((left, right) => right.selected - left.selected || left.name.localeCompare(right.name));
+}
+
+export function usageReport(options = {}) {
+  const paths = statePaths(options.stateRoot);
+  const accepted = historyRows(paths).filter((task) => task.status === '已验收');
+  const skills = new Map();
+  const files = new Map();
+  const checks = new Map();
+  let candidateCount = 0;
+  let loadedCandidateCount = 0;
+
+  for (const task of accepted) {
+    for (const skill of task.context?.skills ?? []) {
+      const current = skills.get(skill.name) ?? { selected: 0 };
+      current.selected += 1;
+      skills.set(skill.name, current);
+    }
+    for (const filePath of task.context?.filesToRead ?? []) {
+      const current = files.get(filePath) ?? { selected: 0 };
+      current.selected += 1;
+      files.set(filePath, current);
+    }
+    loadedCandidateCount += task.context?.experienceCandidates?.length ?? 0;
+    if (task.knowledgeCandidate) {
+      candidateCount += 1;
+    }
+    for (const delivery of task.deliveries ?? []) {
+      for (const check of delivery.checks ?? []) {
+        const current = checks.get(check.name) ?? { selected: 0, failed: 0 };
+        current.selected += 1;
+        if (check.status !== 0 || check.error) {
+          current.failed += 1;
+        }
+        checks.set(check.name, current);
+      }
+    }
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    acceptedTaskCount: accepted.length,
+    skillUsage: usageEntries(skills),
+    fileUsage: usageEntries(files),
+    checkUsage: usageEntries(checks),
+    candidateCount,
+    loadedCandidateCount,
     stateRoot: paths.root
   };
 }

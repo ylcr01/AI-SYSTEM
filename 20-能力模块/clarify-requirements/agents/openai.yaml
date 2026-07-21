@@ -1,4 +1,0 @@
-interface:
-  display_name: "需求确认"
-  short_description: "Clarify scope, behavior, risks, and acceptance criteria"
-  default_prompt: "Use $clarify-requirements to clarify this feature before implementation."

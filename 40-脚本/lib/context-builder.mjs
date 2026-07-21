@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { publicContext, resolveContext, SYSTEM_ROOT } from './registry.mjs';
+import {
+  publicContext,
+  resolveContext,
+  selectProjectModule,
+  SYSTEM_ROOT
+} from './registry.mjs';
 
 const ROLE_SKILLS = {
   web: 'develop-web',
@@ -62,16 +67,26 @@ function inferRole(context, intent) {
 }
 
 function selectSkills(role, intent) {
-  const names = [];
+  const intentNames = [];
   for (const route of INTENT_SKILLS) {
     if (route.pattern.test(intent)) {
-      names.push(route.name);
+      intentNames.push(route.name);
     }
   }
-  if (ROLE_SKILLS[role] && !names.includes(ROLE_SKILLS[role])) {
-    names.push(ROLE_SKILLS[role]);
+  const roleSkill = ROLE_SKILLS[role] ?? null;
+  const implementationIntent = /实现|开发|修改|修复|重构|排障|编码|bug|联调|对接/i.test(intent);
+  const names = implementationIntent && roleSkill
+    ? [roleSkill, ...intentNames]
+    : intentNames.length > 0
+      ? intentNames
+      : roleSkill
+        ? [roleSkill]
+        : [];
+  const uniqueNames = [...new Set(names)];
+  if (implementationIntent && roleSkill && !uniqueNames.includes(roleSkill)) {
+    uniqueNames.unshift(roleSkill);
   }
-  return names.slice(0, 2).map((name) => ({
+  return uniqueNames.slice(0, 2).map((name) => ({
     name,
     path: path.join(SYSTEM_ROOT, '20-能力模块', name, 'SKILL.md')
   })).filter((item) => fs.existsSync(item.path));
@@ -145,37 +160,86 @@ function contextFiles(context, skills, intent) {
   if (projectFacts.length === 0 && templateFacts.length === 0) {
     addFile(projectFacts, existingFile(context.gitRoot ?? context.cwd, 'AGENTS.md'));
   }
-  const maximumFacts = Math.max(0, 8 - skills.length);
+  const maximumFacts = Math.max(0, 10 - skills.length);
   const prioritizedFacts = [
-    ...projectFacts.slice(0, 5),
+    ...projectFacts.slice(0, 3),
     ...templateFacts.slice(0, 2),
+    ...projectFacts.slice(3, 5),
+    ...templateFacts.slice(2, 3),
     ...projectFacts.slice(5),
-    ...templateFacts.slice(2)
+    ...templateFacts.slice(3)
   ];
   return prioritizedFacts.slice(0, maximumFacts)
     .concat(skills.map((skill) => skill.path));
 }
 
+function relevantExperience(context, intent, stateRoot) {
+  const projectId = context.project?.id ?? null;
+  if (!projectId || !/^[a-z0-9][a-z0-9-]*$/.test(projectId) || !intent) {
+    return [];
+  }
+  const root = path.resolve(stateRoot ?? path.join(SYSTEM_ROOT, '80-运行记录'));
+  const filePath = path.join(root, '项目候选', projectId + '.jsonl');
+  if (!fs.existsSync(filePath)) {
+    return [];
+  }
+  const normalizedIntent = intent.toLowerCase();
+  return fs.readFileSync(filePath, 'utf8').split(/\r?\n/)
+    .filter(Boolean)
+    .slice(-100)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    })
+    .filter((candidate) => candidate.status === 'candidate'
+      && candidate.scope === 'project'
+      && candidate.projectId === projectId
+      && Array.isArray(candidate.keywords)
+      && candidate.keywords.some((keyword) => (
+        typeof keyword === 'string' && normalizedIntent.includes(keyword.toLowerCase())
+      )))
+    .slice(-2)
+    .reverse()
+    .map((candidate) => ({
+      sourceTaskId: candidate.sourceTaskId,
+      summary: candidate.summary,
+      rootCause: candidate.rootCause,
+      keywords: candidate.keywords,
+      verification: candidate.verification ?? []
+    }));
+}
+
 export function buildContext(options = {}) {
   const intent = String(options.intent ?? '').trim();
-  const context = resolveContext({
+  let context = resolveContext({
     cwd: options.cwd,
     projectId: options.project,
-    templateId: options.template
+    templateId: options.template,
+    registry: options.registry
   });
-  const role = inferRole(context, intent);
+  let role = inferRole(context, intent);
+  context = selectProjectModule(context, role);
+  role = inferRole(context, intent);
   const skills = selectSkills(role, intent);
   const filesToRead = contextFiles(context, skills, intent);
+  const experienceCandidates = relevantExperience(context, intent, options.stateRoot);
   return {
     context: publicContext(context),
     intent,
     role,
     skills,
+    experienceCandidates,
     filesToRead,
     next: [
       '按顺序读取 filesToRead 中存在的入口',
       '只读取目标代码、直接配置和相关验证',
-      '项目事实与模板或经验冲突时，以项目事实为准'
-    ]
+      '项目事实与模板或经验冲突时，以项目事实为准',
+      experienceCandidates.length > 0
+        ? '项目候选只能作为排查提示，使用前必须由当前代码和验证重新确认'
+        : null
+    ].filter(Boolean)
   };
 }

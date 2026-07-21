@@ -41,7 +41,14 @@ export function normalizePath(value) {
   if (!value) {
     return '';
   }
-  return path.resolve(value).replaceAll('\\', '/').toLowerCase();
+  const resolved = path.resolve(value);
+  let comparable = resolved;
+  try {
+    comparable = fs.realpathSync.native(resolved);
+  } catch {
+    // 不存在的登记路径仍保留为绝对路径，交给后续身份检查报告。
+  }
+  return comparable.replaceAll('\\', '/').toLowerCase();
 }
 
 export function runGit(cwd, args, timeout = 3000) {
@@ -453,54 +460,6 @@ function inspectRepository(
   return result;
 }
 
-export function probeRegistry(registry) {
-  const entries = [];
-
-  for (const template of registry.templates.templates) {
-    if (!template.enabled) {
-      continue;
-    }
-    entries.push(inspectRepository(
-      template,
-      'template',
-      registry.localPaths[template.localPathKey],
-      template.repository.canonicalRemote,
-      { ...template.entrypoints, knowledge: template.knowledge?.manifest },
-      template.repository.allowedRemotes
-    ));
-  }
-
-  for (const project of registry.projects.projects) {
-    if (!project.enabled) {
-      continue;
-    }
-    const projectPath = registry.localPaths[project.localPathKey];
-    if (!projectPath || !fs.existsSync(projectPath)) {
-      entries.push({
-        type: 'project',
-        id: project.id,
-        path: projectPath ?? null,
-        status: 'missing',
-        errors: ['项目父目录不可访问'],
-        warnings: []
-      });
-    }
-    for (const module of project.modules) {
-      entries.push(inspectRepository(
-        { ...module, id: module.id },
-        'project-module',
-        registry.localPaths[module.localPathKey],
-        module.canonicalRemote,
-        { agents: 'AGENTS.md' },
-        [],
-        module.subpath
-      ));
-    }
-  }
-
-  return entries;
-}
-
 function enabledTemplates(registry) {
   return registry.templates.templates.filter((template) => template.enabled);
 }
@@ -515,6 +474,84 @@ function pathContains(parentPath, childPath) {
   return child === parent || child.startsWith(parent + '/');
 }
 
+function boundTemplate(registry, module) {
+  if (!module.templateId) {
+    return { template: null, templatePath: null };
+  }
+  const template = enabledTemplates(registry).find((item) => item.id === module.templateId);
+  if (!template) {
+    throw new Error('项目模块绑定的模板不可用: ' + module.templateId);
+  }
+  const templatePath = registry.localPaths[template.localPathKey] ?? null;
+  const probe = inspectRepository(
+    template,
+    'template',
+    templatePath,
+    template.repository.canonicalRemote,
+    { ...template.entrypoints, knowledge: template.knowledge?.manifest },
+    template.repository.allowedRemotes
+  );
+  if (probe.errors.length > 0) {
+    throw new Error('项目模块绑定的模板身份冲突: '
+      + template.id + ' - ' + probe.errors.join('；'));
+  }
+  return { template, templatePath };
+}
+
+function withProjectModule(context, module) {
+  const modulePath = context.registry.localPaths[module.localPathKey] ?? null;
+  const probe = inspectRepository(
+    module,
+    'project-module',
+    modulePath,
+    module.canonicalRemote,
+    { agents: 'AGENTS.md' },
+    [],
+    module.subpath
+  );
+  if (probe.errors.length > 0) {
+    throw new Error('项目模块身份冲突: ' + module.id + ' - ' + probe.errors.join('；'));
+  }
+  const { template, templatePath } = boundTemplate(context.registry, module);
+  return {
+    ...context,
+    kind: 'project-module',
+    gitRoot: probe.gitRoot,
+    remote: probe.remote,
+    module,
+    modulePath,
+    template: template ?? null,
+    templatePath,
+    moduleCandidates: null
+  };
+}
+
+export function selectProjectModule(context, role = null) {
+  if (!context.project || context.module) {
+    return context;
+  }
+  const enabledCandidates = context.project.modules.filter((module) => {
+    const modulePath = context.registry.localPaths[module.localPathKey];
+    return modulePath && fs.existsSync(modulePath);
+  });
+  const roleCandidates = role
+    ? enabledCandidates.filter((module) => module.role === role)
+    : enabledCandidates;
+  const candidates = role ? roleCandidates : enabledCandidates;
+  if (candidates.length === 1) {
+    return withProjectModule(context, candidates[0]);
+  }
+  return {
+    ...context,
+    moduleCandidates: (candidates.length > 0 ? candidates : enabledCandidates).map((module) => ({
+      id: module.id,
+      role: module.role,
+      path: context.registry.localPaths[module.localPathKey] ?? null,
+      templateId: module.templateId ?? null
+    }))
+  };
+}
+
 export function resolveContext(options = {}) {
   const registry = options.registry ?? loadRegistry(options.root);
   const cwd = path.resolve(options.cwd ?? process.cwd());
@@ -522,6 +559,7 @@ export function resolveContext(options = {}) {
   const remote = gitRoot ? normalizeRemote(getGitRemote(gitRoot)) : '';
   const pathIdentity = gitRoot ? normalizePath(gitRoot) : normalizePath(cwd);
   const matches = [];
+  const projectMatches = [];
   const identityConflicts = [];
 
   for (const template of enabledTemplates(registry)) {
@@ -540,6 +578,16 @@ export function resolveContext(options = {}) {
   }
 
   for (const project of enabledProjects(registry)) {
+    const projectPath = registry.localPaths[project.localPathKey];
+    const projectPathMatch = projectPath && pathContains(projectPath, cwd);
+    const projectRemoteMatch = remote && project.modules.some((module) => (
+      remote === normalizeRemote(module.canonicalRemote)
+    ));
+    if (projectPathMatch && !projectRemoteMatch) {
+      identityConflicts.push(project.id);
+    } else if (projectPathMatch && projectRemoteMatch) {
+      projectMatches.push({ kind: 'project', project, localPath: projectPath });
+    }
     for (const module of project.modules) {
       const localPath = registry.localPaths[module.localPathKey];
       const remoteMatch = remote && remote === normalizeRemote(module.canonicalRemote);
@@ -556,6 +604,10 @@ export function resolveContext(options = {}) {
         matches.push({ kind: 'project-module', project, module, localPath });
       }
     }
+  }
+
+  if (!matches.some((match) => match.kind === 'project-module')) {
+    matches.push(...projectMatches);
   }
 
   if (options.projectId) {
@@ -617,27 +669,31 @@ export function resolveContext(options = {}) {
 
   if (matches.length > 1) {
     throw new Error('项目或模板身份发生多重匹配: ' + matches.map((item) => {
-      return item.module?.id ?? item.template?.id;
+      return item.module?.id ?? item.template?.id ?? item.project?.id;
     }).join(', '));
   }
 
   if (matches.length === 1) {
     const match = matches[0];
     if (match.kind === 'project-module') {
-      const template = match.module.templateId
-        ? enabledTemplates(registry).find((item) => item.id === match.module.templateId)
-        : null;
+      return withProjectModule({
+        kind: 'project',
+        cwd,
+        gitRoot,
+        remote,
+        project: match.project,
+        projectPath: registry.localPaths[match.project.localPathKey] ?? null,
+        registry
+      }, match.module);
+    }
+    if (match.kind === 'project') {
       return {
         kind: match.kind,
         cwd,
         gitRoot,
         remote,
         project: match.project,
-        projectPath: registry.localPaths[match.project.localPathKey] ?? null,
-        module: match.module,
-        modulePath: match.localPath,
-        template: template ?? null,
-        templatePath: template ? registry.localPaths[template.localPathKey] ?? null : null,
+        projectPath: match.localPath,
         registry
       };
     }
@@ -685,6 +741,9 @@ export function publicContext(context) {
       subpath: context.module.subpath ?? null,
       templateId: context.module.templateId ?? null
     };
+  }
+  if (Array.isArray(context.moduleCandidates) && context.moduleCandidates.length > 0) {
+    result.moduleCandidates = context.moduleCandidates;
   }
   if (context.template) {
     result.template = {

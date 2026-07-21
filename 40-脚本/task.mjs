@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -12,7 +13,8 @@ import {
   moveTaskStage,
   recordDelivery,
   showTask,
-  taskReport
+  taskReport,
+  usageReport
 } from './lib/task-record.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -25,6 +27,8 @@ const actionAliases = new Map([
   ['show', '查看'],
   ['list', '列表'],
   ['report', '汇总'],
+  ['usage', '减重'],
+  ['reduce', '减重'],
   ['cancel', '取消']
 ]);
 const action = actionAliases.get(args._[0]) ?? args._[0] ?? '帮助';
@@ -51,6 +55,162 @@ function profile(value) {
     throw new Error('检查档位只能是轻量、标准或完整');
   }
   return normalized;
+}
+
+function gitOutput(gitRoot, commandArgs) {
+  if (!gitRoot) {
+    return null;
+  }
+  const result = spawnSync('git', ['-C', gitRoot, ...commandArgs], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10000,
+    maxBuffer: 4 * 1024 * 1024
+  });
+  return result.status === 0 && !result.error ? result.stdout : null;
+}
+
+function fileHash(gitRoot, relativePath) {
+  const output = gitOutput(gitRoot, ['hash-object', '--', relativePath]);
+  return output?.trim() || null;
+}
+
+function statusFiles(gitRoot) {
+  const output = gitOutput(gitRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (output === null) {
+    return [];
+  }
+  const fields = output.split('\0');
+  const files = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const record = fields[index];
+    if (!record || record.length < 4) {
+      continue;
+    }
+    const status = record.slice(0, 2);
+    const relativePath = record.slice(3);
+    files.push({ path: relativePath, status, hash: fileHash(gitRoot, relativePath) });
+    if (/[RC]/.test(status)) {
+      const originalPath = fields[index + 1];
+      if (status.includes('R') && originalPath) {
+        files.push({ path: originalPath, status: 'D ', hash: fileHash(gitRoot, originalPath) });
+      }
+      index += 1;
+    }
+  }
+  return files.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+function baselineSnapshot(gitRoot) {
+  if (!gitRoot) {
+    return null;
+  }
+  return {
+    gitRoot,
+    head: gitOutput(gitRoot, ['rev-parse', 'HEAD'])?.trim() || null,
+    files: statusFiles(gitRoot)
+  };
+}
+
+function fingerprint(files) {
+  const normalized = [...files]
+    .map((item) => ({ path: item.path, hash: item.hash ?? null }))
+    .sort((left, right) => left.path.localeCompare(right.path));
+  return {
+    fingerprint: crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex'),
+    files: normalized
+  };
+}
+
+function taskEvidence(task) {
+  const gitRoot = task.baseline?.gitRoot ?? task.context.gitRoot;
+  if (!gitRoot) {
+    return null;
+  }
+  const baselineFiles = new Map((task.baseline?.files ?? []).map((item) => [item.path, item]));
+  const currentFiles = new Map(statusFiles(gitRoot).map((item) => [item.path, item]));
+  const changed = new Set([...baselineFiles.keys(), ...currentFiles.keys()].filter((filePath) => {
+    const before = baselineFiles.get(filePath) ?? null;
+    const after = currentFiles.get(filePath) ?? null;
+    return JSON.stringify(before) !== JSON.stringify(after);
+  }));
+  const baselineHead = task.baseline?.head ?? task.context.head;
+  const currentHead = gitOutput(gitRoot, ['rev-parse', 'HEAD'])?.trim() || null;
+  if (baselineHead && currentHead && baselineHead !== currentHead) {
+    const committed = gitOutput(gitRoot, ['diff', '--name-only', '-z', baselineHead, currentHead, '--']);
+    for (const filePath of committed?.split('\0').filter(Boolean) ?? []) {
+      changed.add(filePath);
+    }
+  }
+  return fingerprint([...changed].map((filePath) => ({
+    path: filePath,
+    hash: fileHash(gitRoot, filePath)
+  })));
+}
+
+function currentEvidenceFingerprint(task, files) {
+  const gitRoot = task.baseline?.gitRoot ?? task.context.gitRoot;
+  if (!gitRoot || !Array.isArray(files)) {
+    return null;
+  }
+  return fingerprint(files.map((item) => ({
+    path: item.path,
+    hash: fileHash(gitRoot, item.path)
+  }))).fingerprint;
+}
+
+function comparablePath(value) {
+  let current = path.resolve(value);
+  const suffix = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    suffix.unshift(path.basename(current));
+    current = parent;
+  }
+  try {
+    current = fs.realpathSync.native(current);
+  } catch {
+    // 无法解析时继续使用已经规范化的绝对路径。
+  }
+  return path.join(current, ...suffix);
+}
+
+function pathWithin(parentPath, childPath) {
+  const relative = path.relative(comparablePath(parentPath), comparablePath(childPath));
+  return relative === ''
+    || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep));
+}
+
+function resolveAuthorizedScope(cwd, value, gitRoot) {
+  const scope = path.resolve(cwd, String(value ?? cwd));
+  if (gitRoot && !pathWithin(gitRoot, scope)) {
+    throw new Error('授权路径必须位于当前项目仓库内');
+  }
+  return scope;
+}
+
+function assertEvidenceWithinScope(task, evidence) {
+  const gitRoot = task.baseline?.gitRoot ?? task.context.gitRoot;
+  if (!gitRoot || !evidence) {
+    return;
+  }
+  const scope = path.isAbsolute(task.authorizedScope ?? '')
+    ? task.authorizedScope
+    : task.cwd;
+  const outside = evidence.files.filter((item) => (
+    !pathWithin(scope, path.resolve(gitRoot, item.path))
+  ));
+  if (outside.length > 0) {
+    throw new Error('发现授权路径外的任务改动，不能交付: '
+      + outside.slice(0, 5).map((item) => item.path).join('、'));
+  }
+}
+
+function commaList(value) {
+  return String(value ?? '').split(/[,，]/).map((item) => item.trim()).filter(Boolean);
 }
 
 function compactChecks(result) {
@@ -106,18 +266,6 @@ function runChecks(task, requestedProfile) {
   };
 }
 
-function changedFilesFile(value) {
-  if (!value) {
-    return [];
-  }
-  const filePath = path.resolve(String(value));
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
-    throw new Error('--changed-files-file 必须是字符串数组');
-  }
-  return parsed;
-}
-
 function print(value) {
   console.log(JSON.stringify(value, null, 2));
 }
@@ -159,7 +307,10 @@ function compactTask(result) {
     '模块': task.context.moduleId,
     '模板': task.context.templateId,
     '能力': task.context.skills.map((item) => item.name),
+    '验收要求': task.acceptanceCriteria ?? null,
+    '授权路径': task.authorizedScope ?? null,
     '需读取': task.context.filesToRead,
+    '加载项目候选数量': task.context.experienceCandidates?.length ?? 0,
     '当前阶段': task.currentStage?.name ?? null,
     '交付次数': task.deliveryCount,
     '返工次数': task.reworkCount,
@@ -176,6 +327,7 @@ function compactDelivery(result) {
     '验证档位': profileText(result.delivery.checkProfile),
     '验证耗时毫秒': result.delivery.checkDurationMs,
     '修改文件数量': result.delivery.changedFiles.length,
+    '交付证据指纹': result.delivery.evidence?.fingerprint ?? null,
     '残留风险': result.delivery.residualRisk
   };
 }
@@ -212,6 +364,26 @@ function chineseReport(report) {
   };
 }
 
+function chineseUsage(report) {
+  const allSkills = fs.readdirSync(path.join(SCRIPT_DIR, '..', '20-能力模块'), {
+    withFileTypes: true
+  }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+  const usedSkills = new Set(report.skillUsage.map((item) => item.name));
+  return {
+    '生成时间': report.generatedAt,
+    '已验收样本数': report.acceptedTaskCount,
+    '能力使用次数': report.skillUsage,
+    '从未被样本选择的能力': allSkills.filter((name) => !usedSkills.has(name)),
+    '检查执行与失败次数': report.checkUsage,
+    '产生项目候选的任务数': report.candidateCount,
+    '加载项目候选的次数': report.loadedCandidateCount,
+    '资料选择次数': report.fileUsage,
+    '说明': report.acceptedTaskCount === 0
+      ? '当前没有已验收样本，不能据此删除任何能力、资料或检查。'
+      : '本结果只提供减重证据，不自动删除或提升任何内容。'
+  };
+}
+
 function help() {
   console.log(`轻量任务入口：
   node ./40-脚本/task.mjs 准备 --cwd <项目路径> --intent <任务摘要> [--profile 轻量|标准|完整]
@@ -221,7 +393,11 @@ function help() {
   node ./40-脚本/task.mjs 查看 --task-id <编号>
   node ./40-脚本/task.mjs 列表
   node ./40-脚本/task.mjs 汇总
+  node ./40-脚本/task.mjs 减重
   node ./40-脚本/task.mjs 取消 --task-id <编号> [--note <原因>]
+
+准备时可追加 --acceptance <验收要求> 和 --scope <授权路径>；授权路径必须位于项目仓库内。
+形成项目候选时，交付命令必须同时提供 --knowledge-candidate、--knowledge-root-cause 和 --knowledge-keywords。
 
 说明：阶段计时是任务边界时间，不声称能测量模型内部思考。未标记的阶段保持未记录。`);
 }
@@ -237,14 +413,23 @@ try {
       project: args.project,
       template: args.template,
       intent,
-      cross: Boolean(args.cross)
+      stateRoot: args['state-root']
     });
+    const taskCwd = context.context.module?.path ?? cwd;
+    const authorizedScope = resolveAuthorizedScope(
+      cwd,
+      args.scope ?? taskCwd,
+      context.context.gitRoot
+    );
     print(compactTask(createTaskRecord({
       stateRoot: args['state-root'],
       summary: intent,
-      cwd,
+      acceptanceCriteria: args.acceptance ?? intent,
+      authorizedScope,
+      cwd: taskCwd,
       checkProfile: profile(args.profile),
       context,
+      baseline: baselineSnapshot(context.context.gitRoot),
       contextLookupMs: Date.now() - contextStartedAt,
       startedAt,
       preparedAt: new Date()
@@ -256,22 +441,28 @@ try {
       name: required('name')
     })));
   } else if (action === '交付') {
+    if (args['skip-checks'] && !args.risk) {
+      throw new Error('跳过自动验证时必须通过 --risk 说明原因和残留风险');
+    }
     const current = showTask({
       stateRoot: args['state-root'],
       taskId: required('task-id')
     }).task;
     const requestedProfile = profile(args.profile ?? current.checkProfile);
     const check = runChecks(current, requestedProfile);
+    const evidence = taskEvidence(current);
+    assertEvidenceWithinScope(current, evidence);
     const result = recordDelivery({
       stateRoot: args['state-root'],
       taskId: current.taskId,
       check,
-      changedFiles: args['changed-files-file']
-        ? changedFilesFile(args['changed-files-file'])
-        : check.changedFiles,
+      changedFiles: evidence ? evidence.files.map((item) => item.path) : check.changedFiles,
+      evidence,
       note: args.note,
       residualRisk: args.risk,
-      knowledgeCandidate: args['knowledge-candidate']
+      knowledgeCandidate: args['knowledge-candidate'],
+      knowledgeRootCause: args['knowledge-root-cause'],
+      knowledgeKeywords: commaList(args['knowledge-keywords'])
     });
     print(compactDelivery(result));
     if (check.status === 'failed') {
@@ -279,11 +470,19 @@ try {
     }
   } else if (action === '验收') {
     const decision = required('decision');
+    const current = showTask({
+      stateRoot: args['state-root'],
+      taskId: required('task-id')
+    }).task;
+    const latestEvidence = current.deliveries.at(-1)?.evidence;
     print(compactTask(acceptTask({
       stateRoot: args['state-root'],
-      taskId: required('task-id'),
+      taskId: current.taskId,
       decision: decision === '通过' ? 'passed' : decision === '退回' ? 'rejected' : decision,
-      note: args.note
+      note: args.note,
+      evidenceFingerprint: latestEvidence
+        ? currentEvidenceFingerprint(current, latestEvidence.files)
+        : null
     })));
   } else if (action === '查看') {
     print(compactTask(showTask({
@@ -304,6 +503,8 @@ try {
     });
   } else if (action === '汇总') {
     print(chineseReport(taskReport({ stateRoot: args['state-root'] })));
+  } else if (action === '减重') {
+    print(chineseUsage(usageReport({ stateRoot: args['state-root'] })));
   } else if (action === '取消') {
     print(compactTask(cancelTask({
       stateRoot: args['state-root'],

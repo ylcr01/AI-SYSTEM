@@ -1,4 +1,0 @@
-interface:
-  display_name: "UI 设计"
-  short_description: "Design practical UI flows, states, and acceptance rules"
-  default_prompt: "Use $design-ui to design the interface and interaction specification."

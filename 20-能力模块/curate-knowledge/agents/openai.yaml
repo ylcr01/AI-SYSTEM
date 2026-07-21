@@ -1,4 +1,0 @@
-interface:
-  display_name: "知识治理"
-  short_description: "Validate, promote, deduplicate, and archive knowledge"
-  default_prompt: "Use $curate-knowledge to evaluate and maintain reusable engineering knowledge."

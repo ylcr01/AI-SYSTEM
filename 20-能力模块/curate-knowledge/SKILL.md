@@ -28,13 +28,16 @@ description: "从已验证任务中提炼、查重、降级和归档候选经验
 当前任务形成候选时，在交付命令中使用：
 
 ```powershell
-node ./40-脚本/task.mjs 交付 --task-id <编号> --knowledge-candidate "<候选摘要>"
+node ./40-脚本/task.mjs 交付 --task-id <编号> --knowledge-candidate "<正确做法摘要>" --knowledge-root-cause "<根因>" --knowledge-keywords "<关键词1,关键词2>"
 ```
+
+候选只有在自动验证通过、项目身份明确并由用户验收后，才进入同项目候选记录。后续任务命中关键词时只能把它当作排查提示，由当前代码和验证重新确认。
 
 需要形成独立候选文档时，读取 `references/经验候选结构.md`，定向检查项目、模板和 `30-知识库/20-候选经验`。系统自检使用：
 
 ```powershell
 node ./40-脚本/check-system.mjs
+node ./40-脚本/task.mjs 减重
 ```
 
 ## 交付

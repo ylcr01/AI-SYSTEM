@@ -8,7 +8,8 @@
 - `projects.json`：业务项目、模块、远程仓库和模板绑定。
 - `local.paths.json`：当前机器的绝对路径，被 Git 忽略。
 - `local.paths.example.json`：可提交的路径键示例。
-- `schemas`：项目和模板的结构说明。
+
+注册表结构由 `40-脚本/lib/registry.mjs` 直接校验，不再维护第二套结构文件。
 
 ## 操作
 

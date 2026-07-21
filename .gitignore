@@ -1,7 +1,6 @@
 10-注册表/local.paths.json
 80-运行记录/*
 !80-运行记录/.gitkeep
-30-知识库/30-知识索引/generated.json
 node_modules/
 coverage/
 *.log

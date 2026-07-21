@@ -1,4 +1,0 @@
-interface:
-  display_name: "服务端开发"
-  short_description: "Implement APIs, data, permissions, and server checks"
-  default_prompt: "Use $develop-server to implement and verify this server task."

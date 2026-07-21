@@ -34,6 +34,10 @@ function manifestChecks(manifest, source) {
       || check.args.some((item) => /[\0\r\n]/.test(item))) {
       throw new Error(check.name + ' 包含不安全的命令字符');
     }
+    const sideEffect = check.sideEffect ?? 'workspace';
+    if (!['none', 'workspace', 'external'].includes(sideEffect)) {
+      throw new Error(check.name + ' 的副作用声明无效');
+    }
     const name = check.name.toLowerCase();
     const inferredProfiles = /text|integrity|format|spell/.test(name)
       ? ['fast', 'standard', 'full', 'release']
@@ -41,9 +45,11 @@ function manifestChecks(manifest, source) {
         ? ['standard', 'full', 'release']
         : ['full', 'release'];
     return {
-      ...check,
+      name: check.name,
+      command: check.command,
+      args: check.args,
       profiles: check.profiles ?? inferredProfiles,
-      required: check.required === true,
+      sideEffect,
       source
     };
   });
@@ -64,7 +70,7 @@ function packageChecks(root) {
       profiles: name === 'test'
         ? ['standard', 'full', 'release']
         : ['full', 'release'],
-      required: false,
+      sideEffect: 'workspace',
       source: 'package.json'
     }));
 }
@@ -98,7 +104,7 @@ function discover(context, root) {
       command: path.join(root, 'mvnw.cmd'),
       args: ['-DskipTests', 'compile'],
       profiles: ['standard', 'full', 'release'],
-      required: false,
+      sideEffect: 'workspace',
       source: 'mvnw.cmd'
     }];
   }
@@ -114,7 +120,24 @@ function changedFiles(root) {
   if (result.status !== 0) {
     return [];
   }
-  return result.stdout.split('\0').filter(Boolean).map((line) => line.slice(3));
+  const fields = result.stdout.split('\0');
+  const files = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const record = fields[index];
+    if (!record || record.length < 4) {
+      continue;
+    }
+    const status = record.slice(0, 2);
+    files.push(record.slice(3));
+    if (/[RC]/.test(status)) {
+      const originalPath = fields[index + 1];
+      if (status.includes('R') && originalPath) {
+        files.push(originalPath);
+      }
+      index += 1;
+    }
+  }
+  return files;
 }
 
 function resolveCommand(command) {
@@ -197,6 +220,10 @@ try {
       checks
     }, null, 2));
   } else {
+    const externalCheck = checks.find((check) => check.sideEffect === 'external');
+    if (externalCheck) {
+      throw new Error('自动检查禁止执行外部写入: ' + externalCheck.name);
+    }
     const results = [];
     for (const check of checks) {
       const result = execute(check, checkRoot, Number(args.timeout ?? 600000));

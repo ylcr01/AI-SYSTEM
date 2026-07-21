@@ -1,7 +1,4 @@
 {
-  "checkSelection": {
-    "impactAware": false
-  },
   "checks": [
     {
       "name": "system-static",
@@ -15,8 +12,7 @@
         "full",
         "release"
       ],
-      "sideEffect": "none",
-      "required": true
+      "sideEffect": "none"
     },
     {
       "name": "lightweight-core-tests",
@@ -34,8 +30,7 @@
         "full",
         "release"
       ],
-      "sideEffect": "none",
-      "required": true
+      "sideEffect": "none"
     }
   ]
 }

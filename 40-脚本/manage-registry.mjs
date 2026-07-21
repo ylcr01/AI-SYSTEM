@@ -1,6 +1,6 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from './lib/args.mjs';
+import { atomicWriteFile } from './lib/atomic-file.mjs';
 import { loadRegistry, normalizeRemote, SYSTEM_ROOT, validateRegistry } from './lib/registry.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -17,9 +17,11 @@ function required(name) {
 }
 
 function writeJsonAtomic(filePath, value) {
-  const temporary = filePath + '.tmp';
-  fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', 'utf8');
-  fs.renameSync(temporary, filePath);
+  atomicWriteFile(
+    filePath,
+    JSON.stringify(value, null, 2) + '\n',
+    path.join(root, '80-运行记录', '.pending')
+  );
 }
 
 function validateBeforeWrite() {

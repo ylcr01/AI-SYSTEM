@@ -1,4 +1,0 @@
-interface:
-  display_name: "环境运维"
-  short_description: "Inspect, plan, and execute environment operations safely"
-  default_prompt: "Use $operate-environments to inspect or plan this environment operation safely."

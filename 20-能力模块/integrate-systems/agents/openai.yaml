@@ -1,4 +1,0 @@
-interface:
-  display_name: "跨端联调"
-  short_description: "Verify contracts, dependencies, integration, and delivery"
-  default_prompt: "Use $integrate-systems to coordinate and verify this cross-system delivery."

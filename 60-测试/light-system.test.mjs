@@ -15,7 +15,7 @@ function run(script, args = []) {
   });
 }
 
-test('系统自检确认旧实现已经退出', () => {
+test('系统自检确认轻量内核和必要骨架完整', () => {
   const result = run('check-system.mjs');
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
@@ -23,6 +23,9 @@ test('系统自检确认旧实现已经退出', () => {
   assert.ok(output.scripts <= 5);
   assert.ok(output.libraries <= 5);
   assert.equal(output.tests, 5);
+  assert.equal(output.knowledgeLayers, 6);
+  assert.equal(output.runtimeLayers, 2);
+  assert.equal(output.requiredSkills, 8);
 });
 
 test('完整检查计划只包含两项明确检查', () => {

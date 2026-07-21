@@ -9,18 +9,51 @@ const REQUIRED_FILES = [
   'package.json',
   '10-注册表/projects.json',
   '10-注册表/templates.json',
+  '30-知识库/README.md',
   '40-脚本/build-context.mjs',
   '40-脚本/task.mjs',
   '40-脚本/run-checks.mjs',
   '40-脚本/manage-registry.mjs',
   '50-检查规则/10-通用检查.md',
   '50-检查规则/20-高风险检查.md',
-  '70-文档/20-当前架构与目录.md'
+  '70-文档/20-当前架构与目录.md',
+  '70-文档/40-项目模板接入.md',
+  '70-文档/50-经验提炼与减重.md',
+  '70-文档/60-维护与清理.md',
+  '80-运行记录/README.md',
+  '80-运行记录/进行中/.gitkeep',
+  '80-运行记录/项目候选/.gitkeep'
+];
+
+const REQUIRED_SKILLS = [
+  'clarify-requirements',
+  'curate-knowledge',
+  'design-ui',
+  'develop-app',
+  'develop-server',
+  'develop-web',
+  'integrate-systems',
+  'operate-environments'
+];
+
+const REQUIRED_KNOWLEDGE_DIRECTORIES = [
+  '30-知识库/10-项目经验/10-候选',
+  '30-知识库/10-项目经验/20-已验证',
+  '30-知识库/20-模板经验/10-候选',
+  '30-知识库/20-模板经验/20-已验证',
+  '30-知识库/30-通用经验/10-候选',
+  '30-知识库/30-通用经验/20-已验证'
+];
+
+const REQUIRED_RUNTIME_DIRECTORIES = [
+  '80-运行记录/进行中',
+  '80-运行记录/项目候选'
 ];
 
 const REMOVED_PATHS = [
   '10-注册表/schemas',
   '30-知识库/10-通用知识',
+  '30-知识库/20-候选经验',
   '30-知识库/30-知识索引',
   '40-脚本/task-lifecycle.mjs',
   '70-文档/10-系统目标与边界.md',
@@ -50,6 +83,22 @@ function readJson(relativePath) {
 for (const relativePath of REQUIRED_FILES) {
   if (!fs.existsSync(path.join(SYSTEM_ROOT, relativePath))) {
     addError(relativePath, '缺少轻量内核文件');
+  }
+}
+
+for (const relativePath of REQUIRED_KNOWLEDGE_DIRECTORIES) {
+  const directoryPath = path.join(SYSTEM_ROOT, relativePath);
+  if (!fs.existsSync(directoryPath) || !fs.statSync(directoryPath).isDirectory()) {
+    addError(relativePath, '缺少知识库层级');
+  } else if (!fs.existsSync(path.join(directoryPath, 'README.md'))) {
+    addError(relativePath, '缺少可提交的知识库层级占位');
+  }
+}
+
+for (const relativePath of REQUIRED_RUNTIME_DIRECTORIES) {
+  const directoryPath = path.join(SYSTEM_ROOT, relativePath);
+  if (!fs.existsSync(directoryPath) || !fs.statSync(directoryPath).isDirectory()) {
+    addError(relativePath, '缺少运行记录层级');
   }
 }
 
@@ -109,6 +158,11 @@ const skills = fs.existsSync(skillsRoot)
 if (skills.length === 0) {
   addError('20-能力模块', '至少需要一个能力模块');
 }
+for (const skillName of REQUIRED_SKILLS) {
+  if (!fs.existsSync(path.join(skillsRoot, skillName, 'SKILL.md'))) {
+    addError('20-能力模块/' + skillName, '缺少核心能力入口');
+  }
+}
 
 const result = {
   ok: errors.length === 0,
@@ -118,7 +172,10 @@ const result = {
     .filter((name) => name.endsWith('.mjs')).length,
   tests: fs.readdirSync(path.join(SYSTEM_ROOT, '60-测试'))
     .filter((name) => name.endsWith('.test.mjs')).length,
+  knowledgeLayers: REQUIRED_KNOWLEDGE_DIRECTORIES.length,
+  runtimeLayers: REQUIRED_RUNTIME_DIRECTORIES.length,
   skills: skills.length,
+  requiredSkills: REQUIRED_SKILLS.length,
   templates: registry?.templates?.templates?.length ?? 0,
   projects: registry?.projects?.projects?.length ?? 0,
   errors,

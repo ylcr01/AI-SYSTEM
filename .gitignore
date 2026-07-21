@@ -1,6 +1,13 @@
 10-注册表/local.paths.json
 80-运行记录/*
 !80-运行记录/.gitkeep
+!80-运行记录/README.md
+!80-运行记录/进行中/
+80-运行记录/进行中/*
+!80-运行记录/进行中/.gitkeep
+!80-运行记录/项目候选/
+80-运行记录/项目候选/*
+!80-运行记录/项目候选/.gitkeep
 node_modules/
 coverage/
 *.log

@@ -2,6 +2,14 @@
   "schemaVersion": 1,
   "routes": [
     {
+      "keywords": ["项目定位", "模板定位", "注册表", "build-context", "上下文解析", "执行范围", "Git 根"],
+      "read": ["20-通用已验证/10-目标身份解析与执行范围确认.md"]
+    },
+    {
+      "keywords": ["Windows", "cmd /c", "批处理", "路径空格", "pnpm", "where.exe", "命令引用"],
+      "read": ["20-通用已验证/20-Windows 批处理命令分发.md"]
+    },
+    {
       "keywords": ["需求", "歧义", "根因", "排障", "修复"],
       "read": ["10-通用候选/10-任务理解与根因确认.md"]
     },

@@ -1,8 +1,8 @@
 {
-  "template.web-vben": "D:/templates/web-template-vben",
-  "template.app-uniapp": "D:/templates/uni-app-template",
-  "template.app-uniapp-base": "D:/templates/uni-app-base-template",
-  "template.server-ruoyi": "D:/templates/server-template",
+  "template.web-vben": "D:/00AI模版库/01-web/web-template01",
+  "template.app-uniapp": "D:/00AI模版库/04-miniapp/uni-app-template01",
+  "template.app-uniapp-base": "D:/00AI模版库/04-miniapp/uni-app-base-template01",
+  "template.server-ruoyi": "D:/00AI模版库/02-server/server-template01",
   "project.example": "D:/projects/example",
   "project.example.web": "D:/projects/example/web",
   "project.example.server": "D:/projects/example/server"

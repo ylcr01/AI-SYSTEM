@@ -1,7 +1,5 @@
 ---
 scope: universal
-status: validated
-promotion: seeded
 evidence_scope: single-task
 ---
 
@@ -38,7 +36,7 @@ evidence_scope: single-task
 
 ## 验证与来源
 
-来源：2026-07-22 真实 Windows 工程任务。工具本体和其 `.cmd` shim 均可独立执行；自动化脚本经 `cmd /c` 分发含空格路径时复现路径前缀被当成命令。经用户明确确认，作为通用种子规则使用；当前不作为跨底座证据提升案例。
+来源：2026-07-22 真实 Windows 工程任务。工具本体和其 `.cmd` shim 均可独立执行；自动化脚本经 `cmd /c` 分发含空格路径时复现路径前缀被当成命令。经用户明确确认后纳入通用经验；当前证据范围仍为单次任务，使用时需结合当前环境重新验证。
 
 ## 检索关键词
 

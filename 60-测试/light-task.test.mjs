@@ -93,6 +93,21 @@ test('任务可从准备、阶段、交付走到用户验收', (t) => {
     name: '编码',
     at: '2026-07-20T00:00:03.000Z'
   });
+  assert.throws(() => recordDelivery({
+    stateRoot,
+    taskId: created.task.taskId,
+    check: {
+      status: 'passed',
+      profile: 'fast',
+      startedAt: '2026-07-20T00:00:08.000Z',
+      finishedAt: '2026-07-20T00:00:09.000Z',
+      results: [{ name: 'static', status: 0, durationMs: 1000 }]
+    },
+    knowledgeExperience: '表格刷新后保持稳定实体映射',
+    knowledgeRootCause: '数组序号被误用为稳定业务标识',
+    knowledgeKeywords: ['表格', '唯一键']
+  }), /缺少经验触发现象/);
+
   const delivered = recordDelivery({
     stateRoot,
     taskId: created.task.taskId,
@@ -109,14 +124,18 @@ test('任务可从准备、阶段、交付走到用户验收', (t) => {
     },
     note: '实现完成',
     residualRisk: '无已知风险',
-    knowledgeCandidate: '表格刷新后保持稳定实体映射',
+    knowledgeExperience: '表格刷新后保持稳定实体映射',
+    knowledgeTrigger: '表格刷新后，选中项或编辑对象发生错位',
     knowledgeRootCause: '数组序号被误用为稳定业务标识',
+    knowledgeAction: '确认实体标识来源，并在刷新和重新排序后继续使用稳定业务键',
+    knowledgeVerification: '验证目标实体映射正确，并确认刷新前后的选择和编辑行为均未回归',
+    knowledgeBoundary: '适用于列表顺序可能变化的实体映射；不适用于数组序号本身就是业务标识的场景',
     knowledgeKeywords: ['表格', '唯一键']
   });
   assert.equal(delivered.task.status, '等待验收');
   assert.equal(delivered.task.timingsMs.coding, 5000);
   assert.deepEqual(delivered.delivery.changedFiles, ['src/page.ts']);
-  assert.equal(delivered.delivery.knowledgeCandidate.scope, 'project');
+  assert.equal(delivered.delivery.knowledgeExperience.scope, 'project');
 
   assert.throws(() => acceptTask({
     stateRoot,
@@ -145,17 +164,24 @@ test('任务可从准备、阶段、交付走到用户验收', (t) => {
   assert.equal(report.bottleneck.stage, 'coding');
   const usage = usageReport({ stateRoot });
   assert.equal(usage.acceptedTaskCount, 1);
-  assert.equal(usage.candidateCount, 1);
-  const candidateFile = path.join(
+  assert.equal(usage.experienceCount, 1);
+  const experienceFile = path.join(
     projectRoot,
     '.ai',
     '30-经验',
-    '10-候选',
     created.task.taskId + '.json'
   );
-  assert.equal(fs.existsSync(candidateFile), true);
-  assert.equal(JSON.parse(fs.readFileSync(candidateFile, 'utf8')).projectId, 'sample');
-  assert.equal(accepted.candidateFile, candidateFile);
+  assert.equal(fs.existsSync(experienceFile), true);
+  const experience = JSON.parse(fs.readFileSync(experienceFile, 'utf8'));
+  assert.equal(experience.projectId, 'sample');
+  assert.equal(experience.schemaVersion, 1);
+  assert.equal(Object.hasOwn(experience, 'status'), false);
+  assert.equal(experience.triggers.keywords[0], '表格');
+  assert.match(experience.actions, /稳定业务键/);
+  assert.match(experience.verification.requirements, /未回归/);
+  assert.match(experience.boundaries, /不适用于/);
+  assert.equal(experience.evidence.sourceTaskId, created.task.taskId);
+  assert.equal(accepted.experienceFile, experienceFile);
   assert.equal(fs.existsSync(path.join(stateRoot, '项目候选')), false);
 });
 

@@ -120,11 +120,15 @@ function compactContext(result = {}) {
     skills: Array.isArray(result.skills)
       ? result.skills.map((item) => ({ name: item.name, path: item.path }))
       : [],
-    experienceCandidates: Array.isArray(result.experienceCandidates)
-      ? result.experienceCandidates.map((item) => ({
+    experiences: Array.isArray(result.experiences ?? result.experienceCandidates)
+      ? (result.experiences ?? result.experienceCandidates).map((item) => ({
         sourceTaskId: item.sourceTaskId,
-        summary: item.summary,
+        title: item.title,
+        trigger: item.trigger,
         rootCause: item.rootCause,
+        actions: item.actions,
+        verification: item.verification,
+        boundaries: item.boundaries,
         keywords: item.keywords
       }))
       : []
@@ -209,84 +213,96 @@ function historyRows(paths) {
     });
 }
 
-function writeProjectCandidate(task) {
-  if (!PROJECT_ID_PATTERN.test(task.knowledgeCandidate.projectId)) {
-    throw new Error('经验候选的项目编号无效');
+function writeProjectExperience(task) {
+  if (!PROJECT_ID_PATTERN.test(task.knowledgeExperience.projectId)) {
+    throw new Error('项目经验的项目编号无效');
   }
   const projectRoot = task.context.projectPath;
   if (!projectRoot || !fs.existsSync(projectRoot) || !fs.statSync(projectRoot).isDirectory()) {
-    throw new Error('无法确定经验候选所属的项目仓库');
+    throw new Error('无法确定经验所属的项目仓库');
   }
   if (task.context.gitRoot && !pathContains(task.context.gitRoot, projectRoot)) {
     throw new Error('项目经验目录不在已确认的项目仓库内');
   }
-  const candidateRoot = path.join(projectRoot, '.ai', '30-经验', '10-候选');
-  if (!pathContains(projectRoot, candidateRoot)) {
+  const experienceRoot = path.join(projectRoot, '.ai', '30-经验');
+  if (!pathContains(projectRoot, experienceRoot)) {
     throw new Error('项目经验目录越出项目仓库');
   }
-  const filePath = path.join(candidateRoot, task.taskId + '.json');
-  const content = JSON.stringify(task.knowledgeCandidate, null, 2) + '\n';
+  const filePath = path.join(experienceRoot, task.taskId + '.json');
+  const content = JSON.stringify(task.knowledgeExperience, null, 2) + '\n';
   if (fs.existsSync(filePath)) {
     if (fs.readFileSync(filePath, 'utf8') !== content) {
-      throw new Error('同一来源任务已经存在内容不同的项目候选');
+      throw new Error('同一来源任务已经存在内容不同的项目经验');
     }
     return filePath;
   }
-  const pendingRoot = path.join(candidateRoot, '.pending');
+  const pendingRoot = path.join(experienceRoot, '.pending');
   atomicWriteFile(filePath, content, pendingRoot, { replace: false });
   try {
     fs.rmdirSync(pendingRoot);
   } catch {
-    // 并发写入或残留临时文件不影响已经发布的候选。
+    // 并发写入或残留临时文件不影响已经发布的经验。
   }
   return filePath;
 }
 
 function archiveTask(paths, task) {
-  const candidateFile = task.status === '已验收' && task.knowledgeCandidate?.projectId
-    ? writeProjectCandidate(task)
+  const experienceFile = task.status === '已验收' && task.knowledgeExperience?.projectId
+    ? writeProjectExperience(task)
     : null;
   fs.mkdirSync(paths.root, { recursive: true });
   fs.appendFileSync(paths.history, JSON.stringify(task) + '\n', 'utf8');
   fs.rmSync(taskPath(paths, task.taskId));
-  return candidateFile;
+  return experienceFile;
 }
 
-function knowledgeCandidate(task, delivery, options) {
-  const summary = optionalText(options.knowledgeCandidate);
-  if (!summary) {
+function knowledgeExperience(task, delivery, options) {
+  const title = optionalText(options.knowledgeExperience);
+  if (!title) {
     return null;
   }
   if (delivery.checkStatus !== 'passed') {
-    throw new Error('只有自动验证通过的交付才能形成经验候选');
+    throw new Error('只有自动验证通过的交付才能形成项目经验');
   }
   if (!task.context.projectId) {
-    throw new Error('经验候选必须先归属到已登记项目');
+    throw new Error('项目经验必须先归属到已登记项目');
   }
   if (!task.context.projectPath) {
-    throw new Error('经验候选必须能够写回对应项目仓库');
+    throw new Error('项目经验必须能够写回对应项目仓库');
   }
   const keywords = Array.isArray(options.knowledgeKeywords)
     ? [...new Set(options.knowledgeKeywords.map((item) => String(item).trim()).filter(Boolean))]
     : [];
   if (keywords.length === 0) {
-    throw new Error('经验候选至少需要一个检索关键词');
+    throw new Error('项目经验至少需要一个检索关键词');
   }
+  const verificationChecks = delivery.checks
+    .filter((check) => check.status === 0 && !check.error)
+    .map((check) => check.name);
   return {
-    status: 'candidate',
+    schemaVersion: 1,
     scope: 'project',
     projectId: task.context.projectId,
     moduleId: task.context.moduleId,
     templateId: task.context.templateId,
-    summary,
-    rootCause: requiredText(options.knowledgeRootCause, '候选根因'),
-    keywords: keywords.slice(0, 12),
-    sourceTaskId: task.taskId,
-    sourceDelivery: delivery.number,
-    createdAt: delivery.deliveredAt,
-    verification: delivery.checks
-      .filter((check) => check.status === 0 && !check.error)
-      .map((check) => check.name)
+    title,
+    triggers: {
+      description: requiredText(options.knowledgeTrigger, '经验触发现象'),
+      keywords: keywords.slice(0, 12)
+    },
+    rootCause: requiredText(options.knowledgeRootCause, '经验根因'),
+    actions: requiredText(options.knowledgeAction, '经验处理方法'),
+    verification: {
+      requirements: requiredText(options.knowledgeVerification, '经验验证要求'),
+      checks: verificationChecks
+    },
+    boundaries: requiredText(options.knowledgeBoundary, '经验适用边界'),
+    evidence: {
+      sourceTaskId: task.taskId,
+      sourceDelivery: delivery.number,
+      createdAt: delivery.deliveredAt,
+      checks: verificationChecks
+    }
   };
 }
 
@@ -336,7 +352,7 @@ export function createTaskRecord(options = {}) {
     firstPass: null,
     acceptanceWaitMs: 0,
     residualRisk: null,
-    knowledgeCandidate: null,
+    knowledgeExperience: null,
     resultNote: null,
     timingsMs: null
   };
@@ -392,15 +408,15 @@ export function recordDelivery(options = {}) {
     evidence,
     note: optionalText(options.note),
     residualRisk: optionalText(options.residualRisk),
-    knowledgeCandidate: null
+    knowledgeExperience: null
   };
-  delivery.knowledgeCandidate = knowledgeCandidate(task, delivery, options);
+  delivery.knowledgeExperience = knowledgeExperience(task, delivery, options);
   task.deliveries.push(delivery);
   task.deliveryCount = delivery.number;
   task.deliveredAt = checkFinishedAt;
   task.resultNote = delivery.note;
   task.residualRisk = delivery.residualRisk;
-  task.knowledgeCandidate = delivery.knowledgeCandidate;
+  task.knowledgeExperience = delivery.knowledgeExperience;
   if (checkStatus === 'failed' || checkStatus === 'unavailable') {
     task.status = '需要修改';
     task.reworkCount += 1;
@@ -451,8 +467,8 @@ export function acceptTask(options = {}) {
   task.finishedAt = decidedAt;
   task.firstPass = task.deliveryCount === 1 && task.userRejectCount === 0;
   updateTimings(task, decidedAt);
-  const candidateFile = archiveTask(paths, task);
-  return { task, filePath: null, candidateFile, stateRoot: paths.root };
+  const experienceFile = archiveTask(paths, task);
+  return { task, filePath: null, experienceFile, stateRoot: paths.root };
 }
 
 export function cancelTask(options = {}) {
@@ -538,8 +554,8 @@ export function usageReport(options = {}) {
   const skills = new Map();
   const files = new Map();
   const checks = new Map();
-  let candidateCount = 0;
-  let loadedCandidateCount = 0;
+  let experienceCount = 0;
+  let loadedExperienceCount = 0;
 
   for (const task of accepted) {
     for (const skill of task.context?.skills ?? []) {
@@ -552,9 +568,11 @@ export function usageReport(options = {}) {
       current.selected += 1;
       files.set(filePath, current);
     }
-    loadedCandidateCount += task.context?.experienceCandidates?.length ?? 0;
-    if (task.knowledgeCandidate) {
-      candidateCount += 1;
+    loadedExperienceCount += task.context?.experiences?.length
+      ?? task.context?.experienceCandidates?.length
+      ?? 0;
+    if (task.knowledgeExperience ?? task.knowledgeCandidate) {
+      experienceCount += 1;
     }
     for (const delivery of task.deliveries ?? []) {
       for (const check of delivery.checks ?? []) {
@@ -574,8 +592,8 @@ export function usageReport(options = {}) {
     skillUsage: usageEntries(skills),
     fileUsage: usageEntries(files),
     checkUsage: usageEntries(checks),
-    candidateCount,
-    loadedCandidateCount,
+    experienceCount,
+    loadedExperienceCount,
     stateRoot: paths.root
   };
 }

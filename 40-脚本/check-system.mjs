@@ -38,8 +38,7 @@ const REQUIRED_SKILLS = [
 ];
 
 const REQUIRED_KNOWLEDGE_DIRECTORIES = [
-  '30-知识库/10-通用候选',
-  '30-知识库/20-通用已验证'
+  '30-知识库/10-通用经验'
 ];
 
 const REQUIRED_RUNTIME_DIRECTORIES = [
@@ -62,6 +61,8 @@ const REMOVED_PATHS = [
   '30-知识库/10-项目经验',
   '30-知识库/20-模板经验',
   '30-知识库/30-通用经验',
+  '30-知识库/10-通用候选',
+  '30-知识库/20-通用已验证',
   '40-脚本/task-lifecycle.mjs',
   '70-文档/10-系统目标与边界.md',
   '70-文档/30-日常任务使用.md',
@@ -124,7 +125,7 @@ function frontMatter(relativePath) {
   const content = fs.readFileSync(path.join(SYSTEM_ROOT, relativePath), 'utf8');
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) {
-    addError(relativePath, '缺少知识状态元数据');
+    addError(relativePath, '缺少知识范围和来源元数据');
     return {};
   }
   return Object.fromEntries(match[1].split(/\r?\n/).map((line) => {
@@ -155,24 +156,14 @@ function validateKnowledgeDocuments(indexedFiles) {
     }
 
     const metadata = frontMatter(systemRelativePath);
-    const validated = relativePath.startsWith('20-通用已验证/');
     if (metadata.scope !== 'universal') {
       addError(systemRelativePath, 'scope 必须是 universal');
     }
-    if (metadata.status !== (validated ? 'validated' : 'candidate')) {
-      addError(systemRelativePath, 'status 与所在目录不一致');
+    if (metadata.status) {
+      addError(systemRelativePath, '单一经验不应声明 candidate 或 validated 状态');
     }
-    if (validated) {
-      if (!['seeded', 'evidence-promoted'].includes(metadata.promotion)) {
-        addError(systemRelativePath, 'promotion 必须是 seeded 或 evidence-promoted');
-      }
-      if (!metadata.evidence_scope) {
-        addError(systemRelativePath, '已验证经验必须声明 evidence_scope');
-      }
-      if (metadata.promotion === 'evidence-promoted'
-        && metadata.evidence_scope !== 'cross-template') {
-        addError(systemRelativePath, '证据提升的通用经验必须声明 cross-template');
-      }
+    if (!metadata.source && !metadata.evidence && !metadata.evidence_scope) {
+      addError(systemRelativePath, '经验必须声明实际来源或证据范围');
     }
   }
 

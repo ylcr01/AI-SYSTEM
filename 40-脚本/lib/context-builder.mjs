@@ -237,50 +237,63 @@ function contextFiles(context, skills, intent) {
   return files;
 }
 
-function relevantExperience(context, intent) {
+function relevantExperiences(context, intent) {
   const projectId = context.project?.id ?? null;
   if (!projectId || !/^[a-z0-9][a-z0-9-]*$/.test(projectId) || !intent) {
     return [];
   }
   const projectRoot = context.projectPath ?? null;
-  const candidateRoot = projectRoot
-    ? path.join(projectRoot, '.ai', '30-经验', '10-候选')
-    : null;
-  if (!candidateRoot
-    || !fs.existsSync(candidateRoot)
-    || !fs.statSync(candidateRoot).isDirectory()) {
+  const experienceRoot = projectRoot ? path.join(projectRoot, '.ai', '30-经验') : null;
+  const roots = experienceRoot
+    ? [
+      experienceRoot,
+      path.join(experienceRoot, '10-候选'),
+      path.join(experienceRoot, '20-已验证')
+    ].filter((root) => fs.existsSync(root) && fs.statSync(root).isDirectory())
+    : [];
+  if (roots.length === 0) {
     return [];
   }
   const normalizedIntent = intent.toLowerCase();
-  return fs.readdirSync(candidateRoot, { withFileTypes: true })
+  return roots.flatMap((root) => fs.readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
-    .map((entry) => entry.name)
-    .sort()
+    .map((entry) => ({
+      name: entry.name,
+      filePath: existingFile(root, entry.name, root)
+    })))
+    .filter((item) => item.filePath)
+    .sort((left, right) => left.name.localeCompare(right.name))
     .slice(-100)
-    .flatMap((name) => {
+    .flatMap((item) => {
       try {
-        const filePath = existingFile(candidateRoot, name, candidateRoot);
-        return filePath ? [JSON.parse(fs.readFileSync(filePath, 'utf8'))] : [];
+        return [JSON.parse(fs.readFileSync(item.filePath, 'utf8'))];
       } catch {
         return [];
       }
     })
-    .filter((candidate) => candidate.status === 'candidate'
-      && candidate.scope === 'project'
-      && candidate.projectId === projectId
-      && Array.isArray(candidate.keywords)
-      && candidate.keywords.some((keyword) => (
+    .filter((experience) => experience.scope === 'project'
+      && experience.projectId === projectId
+      && Array.isArray(experience.triggers?.keywords ?? experience.keywords)
+      && (experience.triggers?.keywords ?? experience.keywords).some((keyword) => (
         typeof keyword === 'string' && normalizedIntent.includes(keyword.toLowerCase())
       )))
     .slice(-2)
     .reverse()
-    .map((candidate) => ({
-      sourceTaskId: candidate.sourceTaskId,
-      summary: candidate.summary,
-      rootCause: candidate.rootCause,
-      keywords: candidate.keywords,
-      verification: candidate.verification ?? []
-    }));
+    .map((experience) => {
+      const legacyVerification = Array.isArray(experience.verification)
+        ? experience.verification
+        : [];
+      return {
+        sourceTaskId: experience.evidence?.sourceTaskId ?? experience.sourceTaskId,
+        title: experience.title ?? experience.summary,
+        trigger: experience.triggers?.description ?? null,
+        rootCause: experience.rootCause,
+        actions: experience.actions ?? null,
+        verification: experience.verification ?? { checks: legacyVerification },
+        boundaries: experience.boundaries ?? null,
+        keywords: experience.triggers?.keywords ?? experience.keywords
+      };
+    });
 }
 
 export function buildContext(options = {}) {
@@ -297,10 +310,10 @@ export function buildContext(options = {}) {
   const executionTarget = assertExecutionTarget(context, options.cwd);
   const skills = selectSkills(role, intent);
   const filesToRead = contextFiles(context, skills, intent);
-  const experienceCandidates = relevantExperience(context, intent);
-  const universalCandidateRoot = path.join(SYSTEM_ROOT, '30-知识库', '10-通用候选');
-  const hasUniversalCandidate = filesToRead.some((filePath) => (
-    pathContains(universalCandidateRoot, filePath)
+  const experiences = relevantExperiences(context, intent);
+  const universalExperienceRoot = path.join(SYSTEM_ROOT, '30-知识库', '10-通用经验');
+  const hasUniversalExperience = filesToRead.some((filePath) => (
+    pathContains(universalExperienceRoot, filePath)
   ));
   return {
     context: publicContext(context),
@@ -308,14 +321,14 @@ export function buildContext(options = {}) {
     intent,
     role,
     skills,
-    experienceCandidates,
+    experiences,
     filesToRead,
     next: [
       '按顺序读取 filesToRead 中存在的入口',
       '只读取目标代码、直接配置和相关验证',
       '项目事实与整项目底座或经验冲突时，以项目事实为准',
-      experienceCandidates.length > 0 || hasUniversalCandidate
-        ? '候选经验只能作为排查提示，使用前必须由当前代码和验证重新确认'
+      experiences.length > 0 || hasUniversalExperience
+        ? '经验用于辅助判断，使用前必须核对当前代码、业务边界并重新验证；存在冲突时先向用户确认'
         : null
     ].filter(Boolean)
   };

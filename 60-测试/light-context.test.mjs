@@ -70,7 +70,7 @@ test('上下文解析拒绝不存在路径和显式身份不一致的路径', (t
   );
 });
 
-test('项目根可确定唯一模块、模板、主能力和项目仓库候选', (t) => {
+test('项目根可确定唯一模块、模板、主能力和项目经验', (t) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-light-context-'));
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
   const projectRoot = path.join(workspace, 'project');
@@ -99,6 +99,34 @@ test('项目根可确定唯一模块、模板、主能力和项目仓库候选',
     keywords: ['表格'],
     sourceTaskId: 'task-20260721000000000-1234abcd',
     verification: ['target-check']
+  }, null, 2) + '\n');
+  fs.writeFileSync(path.join(
+    projectRoot,
+    '.ai',
+    '30-经验',
+    'task-20260722000000000-5678abcd.json'
+  ), JSON.stringify({
+    schemaVersion: 1,
+    scope: 'project',
+    projectId: 'sample',
+    title: '表格刷新后应保持稳定实体映射',
+    triggers: {
+      description: '表格刷新后，选中项或编辑对象发生错位',
+      keywords: ['表格']
+    },
+    rootCause: '数组序号被误用为稳定业务标识',
+    actions: '使用稳定业务键保存实体映射',
+    verification: {
+      requirements: '验证刷新前后的目标行为和关联行为',
+      checks: ['target-check']
+    },
+    boundaries: '适用于列表顺序可能变化的实体映射',
+    evidence: {
+      sourceTaskId: 'task-20260722000000000-5678abcd',
+      sourceDelivery: 1,
+      createdAt: '2026-07-22T00:00:00.000Z',
+      checks: ['target-check']
+    }
   }, null, 2) + '\n');
   assert.equal(spawnSync('git', ['init', projectRoot], { encoding: 'utf8' }).status, 0);
   assert.equal(spawnSync('git', [
@@ -174,13 +202,16 @@ test('项目根可确定唯一模块、模板、主能力和项目仓库候选',
   assert.ok(result.filesToRead.includes(path.join(
     SYSTEM_ROOT,
     '30-知识库',
-    '10-通用候选',
+    '10-通用经验',
     '10-任务理解与根因确认.md'
   )));
   assert.equal(result.filesToRead.some((filePath) => (
     filePath.includes(path.join('develop-app', '样板'))
   )), false);
-  assert.equal(result.experienceCandidates.length, 1);
+  assert.equal(result.experiences.length, 2);
+  assert.equal(result.experiences[0].title, '表格刷新后应保持稳定实体映射');
+  assert.match(result.experiences[0].trigger, /发生错位/);
+  assert.equal(result.experiences[1].title, '表格唯一键必须稳定');
 
   const mismatchedRole = buildContext({
     cwd: projectRoot,

@@ -23,7 +23,7 @@ test('系统自检确认轻量内核和必要骨架完整', () => {
   assert.ok(output.scripts <= 5);
   assert.ok(output.libraries <= 5);
   assert.equal(output.tests, 5);
-  assert.equal(output.knowledgeLayers, 2);
+  assert.equal(output.knowledgeLayers, 1);
   assert.equal(output.knowledgeDocuments, 8);
   assert.equal(output.indexedKnowledgeDocuments, output.knowledgeDocuments);
   assert.equal(output.runtimeLayers, 1);

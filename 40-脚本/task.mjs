@@ -310,7 +310,9 @@ function compactTask(result) {
     '验收要求': task.acceptanceCriteria ?? null,
     '授权路径': task.authorizedScope ?? null,
     '需读取': task.context.filesToRead,
-    '加载项目候选数量': task.context.experienceCandidates?.length ?? 0,
+    '加载项目经验数量': task.context.experiences?.length
+      ?? task.context.experienceCandidates?.length
+      ?? 0,
     '当前阶段': task.currentStage?.name ?? null,
     '交付次数': task.deliveryCount,
     '返工次数': task.reworkCount,
@@ -318,8 +320,8 @@ function compactTask(result) {
     '阶段耗时毫秒': chineseTimings(task.timingsMs),
     '记录文件': result.filePath
   };
-  if (Object.hasOwn(result, 'candidateFile')) {
-    output['项目候选写入'] = result.candidateFile;
+  if (Object.hasOwn(result, 'experienceFile')) {
+    output['项目经验写入'] = result.experienceFile;
   }
   return output;
 }
@@ -379,8 +381,8 @@ function chineseUsage(report) {
     '能力使用次数': report.skillUsage,
     '从未被样本选择的能力': allSkills.filter((name) => !usedSkills.has(name)),
     '检查执行与失败次数': report.checkUsage,
-    '产生项目候选的任务数': report.candidateCount,
-    '加载项目候选的次数': report.loadedCandidateCount,
+    '产生项目经验的任务数': report.experienceCount,
+    '加载项目经验的次数': report.loadedExperienceCount,
     '资料选择次数': report.fileUsage,
     '说明': report.acceptedTaskCount === 0
       ? '当前没有已验收样本，不能据此删除任何能力、资料或检查。'
@@ -401,7 +403,7 @@ function help() {
   node ./40-脚本/task.mjs 取消 --task-id <编号> [--note <原因>]
 
 准备时可追加 --acceptance <验收要求> 和 --scope <授权路径>；授权路径必须位于项目仓库内。
-形成项目候选时，交付命令必须同时提供 --knowledge-candidate、--knowledge-root-cause 和 --knowledge-keywords；用户验收后候选写入对应项目仓库。
+形成项目经验时，交付命令必须同时提供 --knowledge-experience、--knowledge-trigger、--knowledge-root-cause、--knowledge-action、--knowledge-verification、--knowledge-boundary 和 --knowledge-keywords；用户验收后经验写入对应项目仓库。
 
 说明：阶段计时是任务边界时间，不声称能测量模型内部思考。未标记的阶段保持未记录。`);
 }
@@ -463,8 +465,12 @@ try {
       evidence,
       note: args.note,
       residualRisk: args.risk,
-      knowledgeCandidate: args['knowledge-candidate'],
+      knowledgeExperience: args['knowledge-experience'],
+      knowledgeTrigger: args['knowledge-trigger'],
       knowledgeRootCause: args['knowledge-root-cause'],
+      knowledgeAction: args['knowledge-action'],
+      knowledgeVerification: args['knowledge-verification'],
+      knowledgeBoundary: args['knowledge-boundary'],
       knowledgeKeywords: commaList(args['knowledge-keywords'])
     });
     print(compactDelivery(result));

@@ -27,6 +27,35 @@ function pathContains(parentPath, childPath) {
     || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
 }
 
+function realDirectory(value) {
+  const resolved = path.resolve(value);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+    throw new Error('目标路径不可访问，不能建立上下文: ' + resolved);
+  }
+  return fs.realpathSync.native(resolved);
+}
+
+function resolvedTargetPath(context) {
+  return context.modulePath
+    ?? context.projectPath
+    ?? context.templatePath
+    ?? context.gitRoot
+    ?? context.cwd;
+}
+
+function assertExecutionTarget(context, requestedCwd) {
+  const requestedPath = realDirectory(requestedCwd ?? context.cwd);
+  const targetPath = realDirectory(resolvedTargetPath(context));
+  const identityPath = realDirectory(
+    context.projectPath ?? context.templatePath ?? context.gitRoot ?? context.cwd
+  );
+  if (!pathContains(identityPath, requestedPath)) {
+    throw new Error('目标路径与上下文解析结果不一致: 请求 ' + requestedPath
+      + '，解析身份范围 ' + identityPath);
+  }
+  return { requestedPath, targetPath, identityPath };
+}
+
 export function existingFile(base, relativePath, allowedRoot = base) {
   if (!base || !relativePath || typeof relativePath !== 'string') {
     return null;
@@ -265,6 +294,7 @@ export function buildContext(options = {}) {
   let role = inferRole(context, intent);
   context = selectProjectModule(context, role);
   role = inferRole(context, intent);
+  const executionTarget = assertExecutionTarget(context, options.cwd);
   const skills = selectSkills(role, intent);
   const filesToRead = contextFiles(context, skills, intent);
   const experienceCandidates = relevantExperience(context, intent);
@@ -274,6 +304,7 @@ export function buildContext(options = {}) {
   ));
   return {
     context: publicContext(context),
+    executionTarget,
     intent,
     role,
     skills,

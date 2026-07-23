@@ -418,9 +418,9 @@ try {
       template: args.template,
       intent
     });
-    const taskCwd = context.context.module?.path ?? cwd;
+    const taskCwd = context.executionTarget.targetPath;
     const authorizedScope = resolveAuthorizedScope(
-      cwd,
+      taskCwd,
       args.scope ?? taskCwd,
       context.context.gitRoot
     );

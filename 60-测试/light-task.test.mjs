@@ -37,6 +37,20 @@ function context(projectRoot) {
   };
 }
 
+test('准备拒绝不存在的目标路径', (t) => {
+  const stateRoot = tempState(t);
+  const missingPath = path.join(stateRoot, 'missing');
+  const result = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '准备',
+    '--cwd', missingPath,
+    '--intent', '修改目标文件',
+    '--state-root', stateRoot
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /目标路径不可访问/);
+});
+
 test('任务可从准备、阶段、交付走到用户验收', (t) => {
   const stateRoot = tempState(t);
   const projectRoot = path.join(stateRoot, 'project');

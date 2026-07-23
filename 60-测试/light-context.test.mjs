@@ -25,6 +25,51 @@ test('显式项目不存在时失败，不按名称猜测身份', () => {
   );
 });
 
+test('上下文解析拒绝不存在路径和显式身份不一致的路径', (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-light-target-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const projectRoot = path.join(workspace, 'project');
+  const otherRoot = path.join(workspace, 'other');
+  fs.mkdirSync(projectRoot);
+  fs.mkdirSync(otherRoot);
+  assert.equal(spawnSync('git', ['init', projectRoot], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', projectRoot, 'remote', 'add', 'origin', 'https://example.com/sample/project.git'
+  ], { encoding: 'utf8' }).status, 0);
+  const registry = {
+    root: SYSTEM_ROOT,
+    templates: { schemaVersion: 1, templates: [] },
+    projects: {
+      schemaVersion: 1,
+      projects: [{
+        id: 'sample',
+        enabled: true,
+        localPathKey: 'project.sample',
+        entrypoints: { agents: 'AGENTS.md' },
+        modules: []
+      }]
+    },
+    localPaths: { 'project.sample': projectRoot }
+  };
+  assert.throws(
+    () => buildContext({
+      cwd: path.join(workspace, 'missing'),
+      intent: '检查',
+      registry
+    }),
+    /目标路径不可访问/
+  );
+  assert.throws(
+    () => buildContext({
+      cwd: otherRoot,
+      project: 'sample',
+      intent: '检查',
+      registry
+    }),
+    /目标路径与上下文解析结果不一致/
+  );
+});
+
 test('项目根可确定唯一模块、模板、主能力和项目仓库候选', (t) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-light-context-'));
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));

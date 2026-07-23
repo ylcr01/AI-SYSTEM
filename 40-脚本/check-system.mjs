@@ -90,9 +90,10 @@ function readJson(relativePath) {
 
 function validateRoutedIndex(relativeIndex, contentRoot, label) {
   const index = readJson(relativeIndex);
+  const indexedFiles = new Set();
   if (index?.schemaVersion !== 1 || !Array.isArray(index?.routes)) {
     addError(relativeIndex, label + '索引结构无效');
-    return;
+    return indexedFiles;
   }
   for (const [routeIndex, route] of index.routes.entries()) {
     if (!Array.isArray(route?.keywords) || route.keywords.length === 0
@@ -111,9 +112,71 @@ function validateRoutedIndex(relativeIndex, contentRoot, label) {
         || !fs.existsSync(contentPath)
         || !fs.statSync(contentPath).isFile()) {
         addError(relativeIndex, label + '文件不存在或越出所属目录: ' + relativePath);
+      } else {
+        indexedFiles.add(path.relative(contentRoot, contentPath).replaceAll(path.sep, '/'));
       }
     }
   }
+  return indexedFiles;
+}
+
+function frontMatter(relativePath) {
+  const content = fs.readFileSync(path.join(SYSTEM_ROOT, relativePath), 'utf8');
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) {
+    addError(relativePath, '缺少知识状态元数据');
+    return {};
+  }
+  return Object.fromEntries(match[1].split(/\r?\n/).map((line) => {
+    const separator = line.indexOf(':');
+    return separator === -1
+      ? [line.trim(), '']
+      : [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
+  }).filter(([key]) => key));
+}
+
+function validateKnowledgeDocuments(indexedFiles) {
+  const knowledgeRoot = path.join(SYSTEM_ROOT, '30-知识库');
+  const documents = REQUIRED_KNOWLEDGE_DIRECTORIES.flatMap((relativeDirectory) => {
+    const directoryPath = path.join(SYSTEM_ROOT, relativeDirectory);
+    if (!fs.existsSync(directoryPath)) {
+      return [];
+    }
+    return fs.readdirSync(directoryPath, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.md') && entry.name !== 'README.md')
+      .map((entry) => path.join(directoryPath, entry.name));
+  });
+
+  for (const filePath of documents) {
+    const relativePath = path.relative(knowledgeRoot, filePath).replaceAll(path.sep, '/');
+    const systemRelativePath = path.relative(SYSTEM_ROOT, filePath).replaceAll(path.sep, '/');
+    if (!indexedFiles.has(relativePath)) {
+      addError('30-知识库/索引.json', '知识文件未被索引: ' + relativePath);
+    }
+
+    const metadata = frontMatter(systemRelativePath);
+    const validated = relativePath.startsWith('20-通用已验证/');
+    if (metadata.scope !== 'universal') {
+      addError(systemRelativePath, 'scope 必须是 universal');
+    }
+    if (metadata.status !== (validated ? 'validated' : 'candidate')) {
+      addError(systemRelativePath, 'status 与所在目录不一致');
+    }
+    if (validated) {
+      if (!['seeded', 'evidence-promoted'].includes(metadata.promotion)) {
+        addError(systemRelativePath, 'promotion 必须是 seeded 或 evidence-promoted');
+      }
+      if (!metadata.evidence_scope) {
+        addError(systemRelativePath, '已验证经验必须声明 evidence_scope');
+      }
+      if (metadata.promotion === 'evidence-promoted'
+        && metadata.evidence_scope !== 'cross-template') {
+        addError(systemRelativePath, '证据提升的通用经验必须声明 cross-template');
+      }
+    }
+  }
+
+  return documents.length;
 }
 
 for (const relativePath of REQUIRED_FILES) {
@@ -131,11 +194,12 @@ for (const relativePath of REQUIRED_KNOWLEDGE_DIRECTORIES) {
   }
 }
 
-validateRoutedIndex(
+const indexedKnowledgeFiles = validateRoutedIndex(
   '30-知识库/索引.json',
   path.join(SYSTEM_ROOT, '30-知识库'),
   '通用经验'
 );
+const knowledgeDocuments = validateKnowledgeDocuments(indexedKnowledgeFiles);
 
 for (const relativePath of REQUIRED_RUNTIME_DIRECTORIES) {
   const directoryPath = path.join(SYSTEM_ROOT, relativePath);
@@ -221,6 +285,8 @@ const result = {
   tests: fs.readdirSync(path.join(SYSTEM_ROOT, '60-测试'))
     .filter((name) => name.endsWith('.test.mjs')).length,
   knowledgeLayers: REQUIRED_KNOWLEDGE_DIRECTORIES.length,
+  knowledgeDocuments,
+  indexedKnowledgeDocuments: indexedKnowledgeFiles.size,
   runtimeLayers: REQUIRED_RUNTIME_DIRECTORIES.length,
   sampleLibraries: REQUIRED_SAMPLE_SKILLS.length,
   skills: skills.length,

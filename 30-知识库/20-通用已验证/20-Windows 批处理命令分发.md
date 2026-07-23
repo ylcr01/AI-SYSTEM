@@ -1,7 +1,8 @@
 ---
 scope: universal
 status: validated
-promotion: user-confirmed
+promotion: seeded
+evidence_scope: single-task
 ---
 
 # Windows 批处理命令分发
@@ -37,7 +38,7 @@ promotion: user-confirmed
 
 ## 验证与来源
 
-来源：2026-07-22 真实 Windows 工程任务。工具本体和其 `.cmd` shim 均可独立执行；自动化脚本经 `cmd /c` 分发含空格路径时复现路径前缀被当成命令。经用户明确授权，提升为通用已验证规则。
+来源：2026-07-22 真实 Windows 工程任务。工具本体和其 `.cmd` shim 均可独立执行；自动化脚本经 `cmd /c` 分发含空格路径时复现路径前缀被当成命令。经用户明确确认，作为通用种子规则使用；当前不作为跨底座证据提升案例。
 
 ## 检索关键词
 

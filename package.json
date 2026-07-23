@@ -3,7 +3,7 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "模板驱动、项目事实优先、能够验证和持续减重的个人 AI 研发操作系统",
+  "description": "模板驱动、项目事实优先、能够验证和持续减重的个人 AI 研发控制中心",
   "scripts": {
     "check": "node ./40-脚本/check-system.mjs",
     "test": "node --test ./60-测试/light-context.test.mjs ./60-测试/light-task.test.mjs ./60-测试/light-checks.test.mjs ./60-测试/light-registry.test.mjs ./60-测试/light-system.test.mjs",

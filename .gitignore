@@ -10,3 +10,4 @@ coverage/
 *.log
 *.local.*
 !10-注册表/local.paths.example.json
+.playwright-mcp/

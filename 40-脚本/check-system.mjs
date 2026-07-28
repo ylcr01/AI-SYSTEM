@@ -16,9 +16,12 @@ const REQUIRED_FILES = [
   '40-脚本/task.mjs',
   '40-脚本/run-checks.mjs',
   '40-脚本/manage-registry.mjs',
+  '40-脚本/rename-directory.mjs',
   '50-检查规则/10-通用检查.md',
   '50-检查规则/20-高风险检查.md',
+  '50-检查规则/naming-rules.json',
   '70-文档/20-当前架构与目录.md',
+  '70-文档/30-工程命名约定.md',
   '70-文档/40-项目模板接入.md',
   '70-文档/50-经验提炼与减重.md',
   '70-文档/60-维护与清理.md',
@@ -119,6 +122,66 @@ function validateRoutedIndex(relativeIndex, contentRoot, label) {
     }
   }
   return indexedFiles;
+}
+
+function validateNamingRules() {
+  const relativePath = '50-检查规则/naming-rules.json';
+  const rules = readJson(relativePath);
+  if (!rules) {
+    return null;
+  }
+  if (rules.schemaVersion !== 1) {
+    addError(relativePath, 'schemaVersion 必须是 1');
+  }
+  if (rules.enforcement?.mode !== 'incremental'
+    || rules.enforcement?.existingPaths !== 'exempt'
+    || rules.enforcement?.mutation !== 'report-only') {
+    addError(relativePath, '必须保持增量检查、存量豁免和只报告不改名');
+  }
+  if (rules.scope?.controlCenter !== 'all-new-paths'
+    || rules.scope?.aiWorkspace !== 'all-new-paths'
+    || !Array.isArray(rules.scope?.workspaceRootPatterns)
+    || rules.scope.workspaceRootPatterns.length === 0
+    || rules.scope?.sourceCode !== 'project-rules'
+    || !Array.isArray(rules.scope?.projectManagedPaths)
+    || rules.scope.projectManagedPaths.length === 0) {
+    addError(relativePath, '适用范围结构无效');
+  }
+  for (const [index, pattern] of (rules.scope?.workspaceRootPatterns ?? []).entries()) {
+    try {
+      new RegExp(pattern, 'u');
+    } catch (error) {
+      addError(relativePath, 'workspaceRootPatterns[' + index + '] 不是有效正则: ' + error.message);
+    }
+  }
+  if (!Array.isArray(rules.fixedNames) || rules.fixedNames.length === 0) {
+    addError(relativePath, '至少需要一个生态固定名称');
+  }
+  for (const key of ['machine', 'hiddenMachine', 'powershell', 'orderedChinese']) {
+    if (typeof rules.patterns?.[key] !== 'string') {
+      addError(relativePath, '缺少 patterns.' + key);
+      continue;
+    }
+    try {
+      new RegExp(rules.patterns[key], 'u');
+    } catch (error) {
+      addError(relativePath, 'patterns.' + key + ' 不是有效正则: ' + error.message);
+    }
+  }
+  if (rules.hardRules?.forbidWhitespace !== true
+    || rules.hardRules?.forbidUnderscore !== true
+    || rules.hardRules?.requireHanForOrderedChinese !== true
+    || rules.hardRules?.localMarker !== '.local'
+    || !Array.isArray(rules.hardRules?.forbiddenTokens)
+    || rules.hardRules.forbiddenTokens.length === 0) {
+    addError(relativePath, '硬规则结构无效');
+  }
+  if (rules.orderedLocations?.workspaceRootDirectories !== true
+    || !Array.isArray(rules.orderedLocations?.markdownParents)
+    || !Array.isArray(rules.orderedLocations?.markdownParentSuffixes)) {
+    addError(relativePath, '人工排序位置结构无效');
+  }
+  return rules;
 }
 
 function frontMatter(relativePath) {
@@ -231,6 +294,8 @@ if (!Array.isArray(manifest?.checks) || manifest.checks.length === 0) {
   }
 }
 
+const namingRules = validateNamingRules();
+
 const packageJson = readJson('package.json');
 if (packageJson?.scripts?.test?.trim() === 'node --test') {
   addError('package.json', '测试命令必须显式列出测试文件');
@@ -282,6 +347,7 @@ const result = {
   sampleLibraries: REQUIRED_SAMPLE_SKILLS.length,
   skills: skills.length,
   requiredSkills: REQUIRED_SKILLS.length,
+  namingPolicy: namingRules?.enforcement?.mode ?? null,
   templates: registry?.templates?.templates?.length ?? 0,
   projects: registry?.projects?.projects?.length ?? 0,
   errors,

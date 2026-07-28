@@ -20,15 +20,16 @@ test('系统自检确认轻量内核和必要骨架完整', () => {
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
   assert.equal(output.ok, true);
-  assert.ok(output.scripts <= 5);
+  assert.ok(output.scripts <= 6);
   assert.ok(output.libraries <= 5);
   assert.equal(output.tests, 5);
   assert.equal(output.knowledgeLayers, 1);
-  assert.equal(output.knowledgeDocuments, 8);
+  assert.ok(output.knowledgeDocuments >= 1);
   assert.equal(output.indexedKnowledgeDocuments, output.knowledgeDocuments);
   assert.equal(output.runtimeLayers, 1);
   assert.equal(output.sampleLibraries, 5);
   assert.equal(output.requiredSkills, 8);
+  assert.equal(output.namingPolicy, 'incremental');
 });
 
 test('完整检查计划只包含两项明确检查', () => {

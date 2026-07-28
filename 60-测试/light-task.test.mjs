@@ -14,6 +14,11 @@ import {
   taskReport,
   usageReport
 } from '../40-脚本/lib/task-record.mjs';
+import {
+  executeRenamePlan,
+  previewRenamePlan,
+  validateRenamePlan
+} from '../40-脚本/rename-directory.mjs';
 
 const SYSTEM_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -36,6 +41,46 @@ function context(projectRoot) {
     skills: [{ name: 'develop-web', path: 'D:\\skill\\SKILL.md' }]
   };
 }
+
+test('目录改名清单只允许目录与 local.paths 路径登记', (t) => {
+  const root = tempState(t);
+  const systemRoot = path.join(root, 'system');
+  const directoryRoot = path.join(root, 'templates');
+  const oldDirectory = path.join(directoryRoot, 'old-name');
+  const newDirectory = path.join(directoryRoot, 'new-name');
+  const registryDirectory = path.join(systemRoot, '10-注册表');
+  const registryFile = path.join(registryDirectory, 'local.paths.json');
+  fs.mkdirSync(oldDirectory, { recursive: true });
+  fs.mkdirSync(registryDirectory, { recursive: true });
+  fs.writeFileSync(registryFile, JSON.stringify({ 'template.example': oldDirectory }, null, 2) + '\n');
+
+  const rawPlan = {
+    schemaVersion: 1,
+    kind: 'outer-directory-rename',
+    moves: [{ from: oldDirectory, to: newDirectory }],
+    registrations: [{
+      file: registryFile,
+      key: 'template.example',
+      from: oldDirectory,
+      to: newDirectory
+    }]
+  };
+  const plan = validateRenamePlan(rawPlan, { systemRoot });
+  const preview = previewRenamePlan(plan);
+  assert.equal(preview.mode, 'preview');
+  assert.deepEqual(preview.policy.doesNotRun, ['install', 'build', 'test', 'lint']);
+
+  const executed = executeRenamePlan(plan);
+  assert.equal(executed.mode, 'execute');
+  assert.equal(fs.existsSync(oldDirectory), false);
+  assert.equal(fs.existsSync(newDirectory), true);
+  assert.equal(JSON.parse(fs.readFileSync(registryFile, 'utf8'))['template.example'], newDirectory);
+
+  assert.throws(() => validateRenamePlan({
+    ...rawPlan,
+    templateId: 'should-not-be-here'
+  }, { systemRoot }), /不允许的字段/);
+});
 
 test('准备拒绝不存在的目标路径', (t) => {
   const stateRoot = tempState(t);
@@ -335,4 +380,146 @@ test('交付证据隔离原有和越界改动并阻止变化后的验收', (t) =
   ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
   assert.notEqual(accept.status, 0);
   assert.match(accept.stderr, /必须重新验证和交付/);
+});
+
+test('命名检查只约束任务基线后新增的系统管理路径', (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-light-naming-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const repository = path.join(workspace, 'repository');
+  const stateRoot = path.join(workspace, 'state');
+  fs.mkdirSync(path.join(repository, '.ai'), { recursive: true });
+  fs.writeFileSync(path.join(repository, '.ai', 'checks.json'), JSON.stringify({
+    checks: [{
+      name: 'target-check',
+      command: 'node',
+      args: ['-e', 'process.exit(0)'],
+      profiles: ['fast'],
+      sideEffect: 'none'
+    }]
+  }));
+  fs.writeFileSync(path.join(repository, 'tracked.txt'), 'baseline\n');
+  assert.equal(spawnSync('git', ['init', repository], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'config', 'user.email', 'test@example.com'
+  ], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'config', 'user.name', 'Light Test'
+  ], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repository, 'add', '.'], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'commit', '-m', 'baseline'
+  ], { encoding: 'utf8' }).status, 0);
+
+  fs.writeFileSync(path.join(repository, '.ai', 'legacy bad.md'), '存量名称\n');
+  const prepare = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '准备',
+    '--cwd', repository,
+    '--intent', '新增系统管理文件',
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--scope', repository
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+
+  const invalidFile = path.join(repository, '.ai', 'bad_name.md');
+  fs.writeFileSync(invalidFile, '新增违规名称\n');
+  const invalidDelivery = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--risk', '无已知风险'
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.notEqual(invalidDelivery.status, 0);
+  assert.match(invalidDelivery.stderr, /bad_name\.md/);
+  fs.rmSync(invalidFile);
+
+  const temporaryName = path.join(repository, '.ai', 'report-final.md');
+  const localFile = path.join(repository, '.ai', 'servers.local.md');
+  fs.writeFileSync(temporaryName, '临时状态名称\n');
+  fs.writeFileSync(localFile, '未忽略的本机文件\n');
+  const hardRuleDelivery = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--risk', '无已知风险'
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.notEqual(hardRuleDelivery.status, 0);
+  assert.match(hardRuleDelivery.stderr, /report-final\.md/);
+  assert.match(hardRuleDelivery.stderr, /servers\.local\.md/);
+  fs.rmSync(temporaryName);
+  fs.rmSync(localFile);
+
+  const validFile = path.join(repository, '.ai', '10-新增经验.md');
+  fs.writeFileSync(validFile, '新增合规名称\n');
+  fs.writeFileSync(path.join(repository, 'business_source.md'), '业务源码遵守项目规则\n');
+  const validDelivery = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--risk', '无已知风险'
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.equal(validDelivery.status, 0, validDelivery.stderr);
+  const delivery = JSON.parse(validDelivery.stdout);
+  assert.equal(delivery['修改文件数量'], 2);
+});
+
+test('AI 工作区根目录对全部新增路径执行命名检查', (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rd-light-workspace-naming-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const repository = path.join(workspace, '01-AI测试工作区');
+  const stateRoot = path.join(workspace, 'state');
+  fs.mkdirSync(path.join(repository, '.ai'), { recursive: true });
+  fs.writeFileSync(path.join(repository, '.ai', 'checks.json'), JSON.stringify({
+    checks: [{
+      name: 'target-check',
+      command: 'node',
+      args: ['-e', 'process.exit(0)'],
+      profiles: ['fast'],
+      sideEffect: 'none'
+    }]
+  }));
+  fs.writeFileSync(path.join(repository, 'tracked.txt'), 'baseline\n');
+  assert.equal(spawnSync('git', ['init', repository], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'config', 'user.email', 'test@example.com'
+  ], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'config', 'user.name', 'Light Test'
+  ], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repository, 'add', '.'], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'commit', '-m', 'baseline'
+  ], { encoding: 'utf8' }).status, 0);
+
+  const prepare = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '准备',
+    '--cwd', repository,
+    '--intent', '新增工作区文件',
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--scope', repository
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+
+  fs.writeFileSync(path.join(repository, 'bad_name.md'), '新增违规名称\n');
+  const delivery = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--risk', '无已知风险'
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.notEqual(delivery.status, 0);
+  assert.match(delivery.stderr, /bad_name\.md/);
 });

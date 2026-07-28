@@ -10,7 +10,8 @@
     "context": "node ./40-脚本/build-context.mjs",
     "task": "node ./40-脚本/task.mjs",
     "checks": "node ./40-脚本/run-checks.mjs",
-    "registry": "node ./40-脚本/manage-registry.mjs"
+    "registry": "node ./40-脚本/manage-registry.mjs",
+    "rename-directory": "node ./40-脚本/rename-directory.mjs"
   },
   "engines": {
     "node": ">=20"

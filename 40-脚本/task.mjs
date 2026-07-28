@@ -19,6 +19,8 @@ import {
 
 const args = parseArgs(process.argv.slice(2));
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SYSTEM_ROOT = path.resolve(SCRIPT_DIR, '..');
+const NAMING_RULES_PATH = path.join(SYSTEM_ROOT, '50-检查规则', 'naming-rules.json');
 const actionAliases = new Map([
   ['prepare', '准备'],
   ['stage', '阶段'],
@@ -109,6 +111,234 @@ function baselineSnapshot(gitRoot) {
     gitRoot,
     head: gitOutput(gitRoot, ['rev-parse', 'HEAD'])?.trim() || null,
     files: statusFiles(gitRoot)
+  };
+}
+
+function normalizedRelativePath(value) {
+  return String(value ?? '').replaceAll('\\', '/').replace(/^\.\/+/, '');
+}
+
+function addedStatus(status) {
+  return status === '??' || /[ARC]/.test(status);
+}
+
+function committedAddedPaths(gitRoot, baselineHead, currentHead) {
+  if (!baselineHead || !currentHead || baselineHead === currentHead) {
+    return [];
+  }
+  const output = gitOutput(gitRoot, [
+    'diff', '--name-status', '-z', '--find-renames', baselineHead, currentHead, '--'
+  ]);
+  if (output === null) {
+    return [];
+  }
+  const fields = output.split('\0');
+  const added = [];
+  for (let index = 0; index < fields.length;) {
+    const status = fields[index++];
+    if (!status) {
+      continue;
+    }
+    if (/^[RC]/.test(status)) {
+      index += 1;
+      const targetPath = fields[index++];
+      if (targetPath) {
+        added.push(targetPath);
+      }
+      continue;
+    }
+    const targetPath = fields[index++];
+    if (status === 'A' && targetPath) {
+      added.push(targetPath);
+    }
+  }
+  return added;
+}
+
+function addParentDirectories(target, relativePath) {
+  const segments = normalizedRelativePath(relativePath).split('/').filter(Boolean);
+  for (let index = 1; index < segments.length; index += 1) {
+    target.add(segments.slice(0, index).join('/'));
+  }
+}
+
+function baselineDirectories(task) {
+  const directories = new Set();
+  const gitRoot = task.baseline?.gitRoot ?? task.context.gitRoot;
+  const baselineHead = task.baseline?.head ?? task.context.head;
+  if (gitRoot && baselineHead) {
+    const tracked = gitOutput(gitRoot, [
+      'ls-tree', '-r', '--name-only', '-z', baselineHead, '--'
+    ]);
+    for (const filePath of tracked?.split('\0').filter(Boolean) ?? []) {
+      addParentDirectories(directories, filePath);
+    }
+  }
+  for (const file of task.baseline?.files ?? []) {
+    addParentDirectories(directories, file.path);
+  }
+  return directories;
+}
+
+function incrementalAddedPaths(task) {
+  const gitRoot = task.baseline?.gitRoot ?? task.context.gitRoot;
+  if (!gitRoot) {
+    return [];
+  }
+  const baselinePaths = new Set(
+    (task.baseline?.files ?? []).map((item) => normalizedRelativePath(item.path))
+  );
+  const addedFiles = new Set();
+  for (const file of statusFiles(gitRoot)) {
+    const relativePath = normalizedRelativePath(file.path);
+    if (addedStatus(file.status) && !baselinePaths.has(relativePath)) {
+      addedFiles.add(relativePath);
+    }
+  }
+
+  const baselineHead = task.baseline?.head ?? task.context.head;
+  const currentHead = gitOutput(gitRoot, ['rev-parse', 'HEAD'])?.trim() || null;
+  for (const filePath of committedAddedPaths(gitRoot, baselineHead, currentHead)) {
+    const relativePath = normalizedRelativePath(filePath);
+    if (!baselinePaths.has(relativePath)) {
+      addedFiles.add(relativePath);
+    }
+  }
+
+  const existingBaselineDirectories = baselineDirectories(task);
+  const paths = new Map();
+  for (const relativePath of addedFiles) {
+    const absolutePath = path.resolve(gitRoot, relativePath);
+    if (!fs.existsSync(absolutePath)) {
+      continue;
+    }
+    paths.set(relativePath, fs.statSync(absolutePath).isDirectory() ? 'directory' : 'file');
+    const segments = relativePath.split('/').filter(Boolean);
+    for (let index = 1; index < segments.length; index += 1) {
+      const directory = segments.slice(0, index).join('/');
+      if (!existingBaselineDirectories.has(directory)) {
+        paths.set(directory, 'directory');
+      }
+    }
+  }
+  return [...paths.entries()]
+    .map(([relativePath, kind]) => ({ path: relativePath, kind }))
+    .sort((left, right) => left.path.localeCompare(right.path));
+}
+
+function matchesManagedPath(relativePath, patterns) {
+  return patterns.some((pattern) => {
+    if (pattern.endsWith('/**')) {
+      const root = pattern.slice(0, -3);
+      return relativePath === root || relativePath.startsWith(root + '/');
+    }
+    return relativePath === pattern;
+  });
+}
+
+function loadNamingRules() {
+  return JSON.parse(fs.readFileSync(NAMING_RULES_PATH, 'utf8'));
+}
+
+function validateOrderedChinese(name, rules) {
+  const stem = path.parse(name).name;
+  const pattern = new RegExp(rules.patterns.orderedChinese, 'u');
+  if (!pattern.test(stem)) {
+    return '需要使用两位数字加中文主题，例如 30-工程命名约定.md';
+  }
+  if (rules.hardRules.requireHanForOrderedChinese
+    && !/\p{Script=Han}/u.test(stem.slice(3))) {
+    return '数字前缀后的主题至少需要包含一个汉字';
+  }
+  return null;
+}
+
+function orderedLocation(relativePath, kind, workspaceRoot, rules) {
+  const parent = path.posix.dirname(relativePath) === '.'
+    ? ''
+    : path.posix.dirname(relativePath);
+  const name = path.posix.basename(relativePath);
+  if (workspaceRoot
+    && kind === 'directory'
+    && parent === ''
+    && rules.orderedLocations.workspaceRootDirectories
+    && !name.startsWith('.')) {
+    return true;
+  }
+  if (kind !== 'file' || path.posix.extname(name) !== '.md') {
+    return false;
+  }
+  return rules.orderedLocations.markdownParents.includes(parent)
+    || rules.orderedLocations.markdownParentSuffixes.some((suffix) => parent.endsWith(suffix));
+}
+
+function validateIncrementalPath(item, workspaceRoot, rules) {
+  const name = path.posix.basename(item.path);
+  if (rules.hardRules.forbidWhitespace && /\s/u.test(name)) {
+    return '名称不得包含空白字符';
+  }
+  if (rules.hardRules.forbidUnderscore && name.includes('_')) {
+    return '名称不得包含下划线';
+  }
+  if (rules.fixedNames.includes(name)) {
+    return null;
+  }
+  if (new RegExp(rules.patterns.hiddenMachine, 'u').test(name)) {
+    return null;
+  }
+  const tokens = name.toLowerCase().split(/[.-]/u);
+  const forbiddenToken = rules.hardRules.forbiddenTokens.find((token) => tokens.includes(token));
+  if (forbiddenToken) {
+    return '名称不得使用临时状态词 ' + forbiddenToken;
+  }
+  if (item.kind === 'file' && name.includes(rules.hardRules.localMarker + '.')) {
+    return '本机私有文件必须由 Git 忽略，不能进入任务交付';
+  }
+  if (orderedLocation(item.path, item.kind, workspaceRoot, rules)) {
+    return validateOrderedChinese(name, rules);
+  }
+  if (name.endsWith('.ps1')) {
+    return new RegExp(rules.patterns.powershell, 'u').test(name)
+      ? null
+      : 'PowerShell 脚本需要使用 Verb-Noun.ps1';
+  }
+  if (/\p{Script=Han}/u.test(name)) {
+    return null;
+  }
+  return new RegExp(rules.patterns.machine, 'u').test(name)
+    ? null
+    : '机器名称需要使用小写 ASCII、短横线和点号';
+}
+
+function validateIncrementalNaming(task) {
+  const startedAt = Date.now();
+  const gitRoot = task.baseline?.gitRoot ?? task.context.gitRoot;
+  const rules = loadNamingRules();
+  const controlCenter = gitRoot
+    ? path.relative(path.resolve(SYSTEM_ROOT), path.resolve(gitRoot)) === ''
+    : false;
+  const workspaceRoot = controlCenter || (gitRoot
+    ? rules.scope.workspaceRootPatterns.some((pattern) => (
+      new RegExp(pattern, 'u').test(path.basename(path.resolve(gitRoot)))
+    ))
+    : false);
+  const paths = incrementalAddedPaths(task).filter((item) => (
+    workspaceRoot || matchesManagedPath(item.path, rules.scope.projectManagedPaths)
+  ));
+  const errors = paths.map((item) => ({
+    path: item.path,
+    message: validateIncrementalPath(item, workspaceRoot, rules)
+  })).filter((item) => item.message);
+  if (errors.length > 0) {
+    throw new Error('新增或重命名路径不符合命名约定: '
+      + errors.slice(0, 5).map((item) => item.path + '（' + item.message + '）').join('、'));
+  }
+  return {
+    name: 'incremental-naming',
+    status: 0,
+    durationMs: Date.now() - startedAt,
+    error: null,
+    checkedPaths: paths.map((item) => item.path)
   };
 }
 
@@ -454,7 +684,9 @@ try {
       taskId: required('task-id')
     }).task;
     const requestedProfile = profile(args.profile ?? current.checkProfile);
+    const namingCheck = validateIncrementalNaming(current);
     const check = runChecks(current, requestedProfile);
+    check.results.unshift(namingCheck);
     const evidence = taskEvidence(current);
     assertEvidenceWithinScope(current, evidence);
     const result = recordDelivery({

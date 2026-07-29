@@ -121,7 +121,7 @@ function selectSkills(role, intent) {
   })).filter((item) => fs.existsSync(item.path));
 }
 
-function routedFiles(base, manifestPath, intent) {
+function routedFiles(base, manifestPath, intent, { specificFirst = false } = {}) {
   if (!base || !manifestPath || !fs.existsSync(manifestPath)) {
     return [];
   }
@@ -135,15 +135,36 @@ function routedFiles(base, manifestPath, intent) {
     return [];
   }
   const normalizedIntent = intent.toLowerCase();
-  const results = [];
-  for (const route of manifest.routes) {
-    const matched = Array.isArray(route?.keywords)
-      && route.keywords.some((keyword) => (
-        typeof keyword === 'string' && normalizedIntent.includes(keyword.toLowerCase())
-      ));
-    if (!matched || !Array.isArray(route.read)) {
-      continue;
+  const matchedRoutes = manifest.routes.map((route, index) => {
+    if (!Array.isArray(route?.keywords) || !Array.isArray(route.read)) {
+      return null;
     }
+    const matchedKeywordLengths = route.keywords
+      .filter((keyword) => typeof keyword === 'string' && keyword.trim())
+      .map((keyword) => keyword.trim())
+      .filter((keyword) => normalizedIntent.includes(keyword.toLowerCase()))
+      .map((keyword) => keyword.length);
+    if (matchedKeywordLengths.length === 0) {
+      return null;
+    }
+    return {
+      route,
+      index,
+      longestKeyword: Math.max(...matchedKeywordLengths),
+      matchedKeywords: matchedKeywordLengths.length,
+      totalKeywordLength: matchedKeywordLengths.reduce((sum, length) => sum + length, 0)
+    };
+  }).filter(Boolean);
+  if (specificFirst) {
+    matchedRoutes.sort((left, right) => (
+      right.longestKeyword - left.longestKeyword
+      || right.matchedKeywords - left.matchedKeywords
+      || right.totalKeywordLength - left.totalKeywordLength
+      || left.index - right.index
+    ));
+  }
+  const results = [];
+  for (const { route } of matchedRoutes) {
     for (const relativePath of route.read) {
       addFile(results, existingFile(base, relativePath));
     }
@@ -168,7 +189,8 @@ function universalKnowledgeFiles(intent) {
   return routedFiles(
     knowledgeRoot,
     path.join(knowledgeRoot, '索引.json'),
-    intent
+    intent,
+    { specificFirst: true }
   ).slice(0, 1);
 }
 

@@ -18,6 +18,25 @@ test('系统自身上下文只返回当前入口，不扫描全部项目和能�
   assert.deepEqual(result.skills, []);
 });
 
+test('通用经验按具体关键词优先且最多加载一条', () => {
+  const cases = [
+    ['排障临时后端联调契约问题', '30-临时后端与长期契约.md'],
+    ['排障普通加载和特定事件更新问题', '40-多阶段属性更新应隔离普通加载与特定事件.md'],
+    ['排障依赖精简误删功能', '20-依赖精简与能力保护.md'],
+    ['图形编辑器旋转拖拽排障', '100-图形编辑器旋转元素的坐标变换一致性.md'],
+    ['组合测试与构建验证', '110-可组合功能应验证状态序列.md']
+  ];
+  for (const [intent, expectedFile] of cases) {
+    const result = buildContext({ cwd: SYSTEM_ROOT, intent });
+    const knowledgeFiles = result.filesToRead.filter((filePath) => (
+      filePath.includes(path.join('30-知识库', '10-通用经验'))
+    ));
+    assert.deepEqual(knowledgeFiles, [
+      path.join(SYSTEM_ROOT, '30-知识库', '10-通用经验', expectedFile)
+    ]);
+  }
+});
+
 test('显式项目不存在时失败，不按名称猜测身份', () => {
   assert.throws(
     () => buildContext({ cwd: SYSTEM_ROOT, project: 'not-registered', intent: '检查' }),
@@ -179,7 +198,7 @@ test('项目根可确定唯一模块、模板、主能力和项目经验', (t) =
   };
   const result = buildContext({
     cwd: projectRoot,
-    intent: '澄清表格页面需求并实现前端修复',
+    intent: '澄清表格页面需求并修复根因未确认的前端问题',
     registry
   });
   assert.equal(result.context.project.id, 'sample');

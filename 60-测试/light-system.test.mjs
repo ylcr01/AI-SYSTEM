@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
@@ -14,6 +15,25 @@ function run(script, args = []) {
     timeout: 30000
   });
 }
+
+test('通用经验统一使用可执行的五段结构', () => {
+  const knowledgeRoot = path.join(SYSTEM_ROOT, '30-知识库', '10-通用经验');
+  const files = fs.readdirSync(knowledgeRoot)
+    .filter((name) => name.endsWith('.md') && name !== 'README.md');
+  for (const name of files) {
+    const content = fs.readFileSync(path.join(knowledgeRoot, name), 'utf8');
+    const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+    assert.ok(match, name + ' 缺少 front matter');
+    assert.match(match[1], /^scope: universal$/m, name);
+    assert.match(match[1], /^triggers: \[[^\]]+\]$/m, name);
+    assert.match(match[1], /^source: .+$/m, name);
+    assert.deepEqual(
+      [...match[2].matchAll(/^## (.+)$/gm)].map((item) => item[1]),
+      ['触发现象', '根本原因', '处理方法', '验证要求', '适用边界'],
+      name
+    );
+  }
+});
 
 test('系统自检确认轻量内核和必要骨架完整', () => {
   const result = run('check-system.mjs');

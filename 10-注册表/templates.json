@@ -84,6 +84,27 @@
         "root": ".ai",
         "manifest": ".ai/manifest.json"
       }
+    },
+    {
+      "id": "web-vben-lite",
+      "role": "web",
+      "enabled": true,
+      "repository": {
+        "canonicalRemote": "github.com/vbenjs/vue-vben-admin",
+        "allowedRemotes": [
+          "github.com/vbenjs/vue-vben-admin"
+        ]
+      },
+      "localPathKey": "template.web-vben-lite",
+      "entrypoints": {
+        "agents": "AGENTS.md",
+        "manifest": "package.json"
+      },
+      "knowledge": {
+        "mode": "in-repo",
+        "root": ".ai",
+        "manifest": ".ai/manifest.json"
+      }
     }
   ]
 }

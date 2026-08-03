@@ -48,15 +48,25 @@ function profile(value) {
     light: 'fast',
     normal: 'standard',
     complete: 'full',
+    release: 'release',
     '轻量': 'fast',
     '标准': 'standard',
-    '完整': 'full'
+    '完整': 'full',
+    '发布': 'release'
   };
-  const normalized = aliases[String(value ?? '轻量')] ?? String(value ?? 'fast');
-  if (!['fast', 'standard', 'full'].includes(normalized)) {
-    throw new Error('检查档位只能是轻量、标准或完整');
+  const normalized = aliases[String(value ?? '标准')] ?? String(value ?? 'standard');
+  if (!['fast', 'standard', 'full', 'release'].includes(normalized)) {
+    throw new Error('检查档位只能是轻量、标准、完整或发布');
   }
   return normalized;
+}
+
+function positiveNumber(value, name, fallback) {
+  const result = Number(value ?? fallback);
+  if (!Number.isFinite(result) || result <= 0) {
+    throw new Error(name + '必须是大于零的数字');
+  }
+  return result;
 }
 
 function gitOutput(gitRoot, commandArgs) {
@@ -443,6 +453,138 @@ function commaList(value) {
   return String(value ?? '').split(/[,，]/).map((item) => item.trim()).filter(Boolean);
 }
 
+function checkPlan(task, requestedProfile) {
+  const execution = spawnSync(process.execPath, [
+    path.join(SCRIPT_DIR, 'run-checks.mjs'),
+    '--cwd', task.cwd,
+    '--profile', requestedProfile
+  ], {
+    cwd: task.cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10000,
+    maxBuffer: 4 * 1024 * 1024
+  });
+  let output = null;
+  try {
+    output = JSON.parse(execution.stdout);
+  } catch {
+    // 计划不可解析时不猜测可缓存性。
+  }
+  if (execution.status !== 0 || !output || !Array.isArray(output.checks)) {
+    throw new Error('无法生成验证计划: '
+      + (execution.error?.message ?? execution.stderr?.trim() ?? '输出无效'));
+  }
+  const checks = output.checks;
+  return {
+    checks,
+    cacheable: checks.length > 0 && checks.every((check) => check.cacheable === true),
+    fingerprint: crypto.createHash('sha256').update(JSON.stringify({
+      checkRoot: output.checkRoot,
+      checks
+    })).digest('hex')
+  };
+}
+
+function declaredInputChange() {
+  if (args['input-change'] === undefined) {
+    return null;
+  }
+  const type = required('input-change');
+  const allowed = new Set([
+    'environment',
+    'dependencies',
+    'service',
+    'test-data',
+    'browser',
+    'other'
+  ]);
+  if (!allowed.has(type)) {
+    throw new Error('--input-change 只能是 environment、dependencies、service、test-data、browser 或 other');
+  }
+  return {
+    type,
+    reason: required('input-change-reason')
+  };
+}
+
+function verificationBaseFingerprint(task, requestedProfile, evidence, plan) {
+  return crypto.createHash('sha256').update(JSON.stringify({
+    acceptanceCriteria: task.acceptanceCriteria ?? null,
+    evidenceFingerprint: evidence?.fingerprint ?? null,
+    planFingerprint: plan.fingerprint,
+    profile: requestedProfile,
+    runtime: {
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch
+    }
+  })).digest('hex');
+}
+
+function verificationFingerprint(baseFingerprint, cycle) {
+  return crypto.createHash('sha256').update(JSON.stringify({
+    baseFingerprint,
+    cycle
+  })).digest('hex');
+}
+
+function verificationSpentMs(task, fingerprintValue) {
+  return (task.deliveries ?? []).reduce((total, delivery) => (
+    total + (
+      !delivery.checkReused && delivery.verificationFingerprint === fingerprintValue
+        ? Number(delivery.checkDurationMs ?? 0)
+        : 0
+    )
+  ), 0);
+}
+
+function latestMatchingDelivery(task, fingerprintValue) {
+  return [...(task.deliveries ?? [])].reverse().find((delivery) => (
+    delivery.verificationFingerprint === fingerprintValue
+  )) ?? null;
+}
+
+function latestBaseDelivery(task, baseFingerprint) {
+  return [...(task.deliveries ?? [])].reverse().find((delivery) => (
+    delivery.verificationBaseFingerprint === baseFingerprint
+  )) ?? null;
+}
+
+function highRiskReasons(task, evidence) {
+  const reasons = [];
+  if (task.verificationPolicy?.riskLevel === 'high') {
+    reasons.push(task.verificationPolicy.riskReason ?? '任务准备时已标记为高风险');
+  }
+
+  const pathRisks = [
+    ['权限或安全路径', /(^|\/)(auth|authentication|authorization|security|permissions?|权限|认证|安全)(\/|$)/iu],
+    ['数据迁移路径', /(^|\/)(migrations?|database|schema|迁移|数据库|数据结构)(\/|$)/iu],
+    ['发布或基础设施路径', /(^|\/)(deploy|deployment|infra|infrastructure|production|部署|生产|基础设施)(\/|$)/iu],
+    ['发布流水线', /(^|\/)\.github\/workflows\//iu],
+    ['构建或依赖文件', /(^|\/)(Dockerfile|docker-compose(?:\.[^.]+)?\.ya?ml|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|requirements[^/]*\.txt|pom\.xml|build\.gradle|settings\.gradle|Cargo\.toml|go\.mod|tsconfig\.json|vite\.config\.[^/]+|webpack\.config\.[^/]+|next\.config\.[^/]+)$/iu]
+  ];
+  for (const file of evidence?.files ?? []) {
+    const normalized = normalizedRelativePath(file.path);
+    for (const [reason, pattern] of pathRisks) {
+      if (pattern.test(normalized)) {
+        reasons.push(reason + '：' + normalized);
+      }
+    }
+  }
+  return [...new Set(reasons)];
+}
+
+function riskWarnings(task) {
+  const text = [task.summary, task.acceptanceCriteria].filter(Boolean).join(' ');
+  const warnings = [
+    ['任务描述可能涉及权限或安全，请核对实际改动路径和验证边界', /权限|安全|隐私|认证|授权/u],
+    ['任务描述可能涉及关键数据，请核对数据约束、恢复能力和验证证据', /迁移|批量数据|支付|资金|库存|不可逆/u],
+    ['任务描述可能涉及发布或外部操作，不得从文本推断已有外部写入授权', /发布|部署|生产|外部写入/u]
+  ];
+  return warnings.filter(([, pattern]) => pattern.test(text)).map(([warning]) => warning);
+}
+
 function compactChecks(result) {
   return (result?.results ?? []).map((item) => ({
     name: item.name,
@@ -452,7 +594,7 @@ function compactChecks(result) {
   }));
 }
 
-function runChecks(task, requestedProfile) {
+function runChecks(task, requestedProfile, evidence, options = {}) {
   const startedAt = new Date();
   if (args['skip-checks']) {
     return {
@@ -464,17 +606,102 @@ function runChecks(task, requestedProfile) {
       results: []
     };
   }
+  const plan = checkPlan(task, requestedProfile);
+  const inputChange = declaredInputChange();
+  const baseFingerprint = verificationBaseFingerprint(
+    task,
+    requestedProfile,
+    evidence,
+    plan
+  );
+  const previousBase = latestBaseDelivery(task, baseFingerprint);
+  const previousCycle = Number(previousBase?.verificationCycle ?? 0);
+  const cycle = inputChange ? previousCycle + 1 : previousCycle;
+  const inputFingerprint = verificationFingerprint(baseFingerprint, cycle);
+  const previous = latestMatchingDelivery(task, inputFingerprint);
+  if (previous?.checkStatus === 'passed' && plan.cacheable && !inputChange) {
+    return {
+      startedAt: startedAt.toISOString(),
+      finishedAt: new Date().toISOString(),
+      durationMs: 0,
+      status: 'passed',
+      profile: requestedProfile,
+      results: previous.checks ?? [],
+      reused: true,
+      reusedFromDelivery: previous.number,
+      verificationFingerprint: inputFingerprint,
+      verificationBaseFingerprint: baseFingerprint,
+      verificationCycle: cycle,
+      planFingerprint: plan.fingerprint,
+      planCacheable: true
+    };
+  }
+
+  const continuous = task.verificationPolicy?.continuous === true
+    || args['continue-verification'] === true;
+  if (args['continue-verification'] === true) {
+    required('continuation-note');
+  }
+  const diagnosticRetry = args['diagnostic-retry'] === true;
+  if (diagnosticRetry && inputChange) {
+    throw new Error('诊断性重试和已声明的验证输入变化不能同时使用');
+  }
+  const resumingBudgetStop = continuous
+    && previous?.checkStatus === 'unavailable'
+    && previous.stopReason === 'budget';
+  if (previous
+    && ['failed', 'unavailable'].includes(previous.checkStatus)
+    && !resumingBudgetStop
+    && !inputChange) {
+    if (!diagnosticRetry) {
+      throw new Error('验证输入没有变化，禁止重复运行失败检查；请先修改相关输入，'
+        + '或声明 --input-change 和 --input-change-reason，'
+        + '或使用 --diagnostic-retry --retry-reason <原因> 进行一次诊断性重试');
+    }
+    if (previous.diagnosticRetry) {
+      throw new Error('相同验证输入已经使用过一次诊断性重试，必须先改变相关输入或向用户汇报');
+    }
+    required('retry-reason');
+  } else if (diagnosticRetry) {
+    throw new Error('只有相同输入的上次验证失败时才能使用 --diagnostic-retry');
+  }
+
+  const highRisk = options.upgradeReasons.length > 0;
+  const budgetMs = Number(task.verificationPolicy?.budgetMs ?? 300000);
+  const remainingMs = budgetMs - verificationSpentMs(task, inputFingerprint);
+  if (!highRisk && !continuous && remainingMs <= 0) {
+    return {
+      startedAt: startedAt.toISOString(),
+      finishedAt: new Date().toISOString(),
+      durationMs: 0,
+      status: 'unavailable',
+      profile: requestedProfile,
+      results: [],
+      failure: '当前稳定输入版本的普通验证预算已经用尽，已停止并等待用户决定',
+      stopReason: 'budget',
+      verificationFingerprint: inputFingerprint,
+      verificationBaseFingerprint: baseFingerprint,
+      verificationCycle: cycle,
+      planFingerprint: plan.fingerprint,
+      planCacheable: plan.cacheable,
+      inputChange
+    };
+  }
+  const timeoutMs = highRisk || continuous
+    ? positiveNumber(args.timeout, '验证超时', 600000)
+    : Math.min(positiveNumber(args.timeout, '验证超时', remainingMs), remainingMs);
   const commandArgs = [
     path.join(SCRIPT_DIR, 'run-checks.mjs'),
     '--cwd', task.cwd,
     '--profile', requestedProfile,
-    '--execute'
+    '--execute',
+    '--timeout', String(Math.max(1, Math.floor(timeoutMs)))
   ];
   const execution = spawnSync(process.execPath, commandArgs, {
     cwd: task.cwd,
     encoding: 'utf8',
     windowsHide: true,
-    timeout: Number(args.timeout ?? 600000),
+    timeout: Math.max(1, Math.floor(timeoutMs)),
     maxBuffer: 4 * 1024 * 1024
   });
   const finishedAt = new Date();
@@ -484,15 +711,33 @@ function runChecks(task, requestedProfile) {
   } catch {
     // 非 JSON 输出会作为验证不可用处理，不猜测成功。
   }
+  const rawStatus = execution.error?.code === 'ETIMEDOUT'
+    ? 'unavailable'
+    : output?.ok === true && execution.status === 0 ? 'passed' : 'failed';
   return {
     startedAt: startedAt.toISOString(),
     finishedAt: finishedAt.toISOString(),
     durationMs: finishedAt.getTime() - startedAt.getTime(),
-    status: output?.ok === true && execution.status === 0 ? 'passed' : 'failed',
+    status: diagnosticRetry && rawStatus === 'passed' ? 'unavailable' : rawStatus,
     profile: requestedProfile,
     results: compactChecks(output),
     changedFiles: Array.isArray(output?.changedFiles) ? output.changedFiles : [],
-    failure: execution.error?.message ?? execution.stderr?.trim() ?? null
+    failure: diagnosticRetry && rawStatus === 'passed'
+      ? '诊断性重试虽然通过，但不能把偶然通过记为稳定证据；请定位原因或如实记录未验证项'
+      : execution.error?.code === 'ETIMEDOUT' && !highRisk && !continuous
+        ? '当前稳定输入版本的普通验证达到预算，已停止并等待用户决定'
+        : execution.error?.message ?? execution.stderr?.trim() ?? null,
+    stopReason: execution.error?.code === 'ETIMEDOUT' && !highRisk && !continuous
+      ? 'budget'
+      : null,
+    diagnosticRetry,
+    retryReason: args['retry-reason'] === true ? null : args['retry-reason'] ?? null,
+    verificationFingerprint: inputFingerprint,
+    verificationBaseFingerprint: baseFingerprint,
+    verificationCycle: cycle,
+    planFingerprint: plan.fingerprint,
+    planCacheable: plan.cacheable,
+    inputChange
   };
 }
 
@@ -539,6 +784,10 @@ function compactTask(result) {
     '能力': task.context.skills.map((item) => item.name),
     '验收要求': task.acceptanceCriteria ?? null,
     '授权路径': task.authorizedScope ?? null,
+    '普通验证预算毫秒': task.verificationPolicy?.budgetMs ?? 300000,
+    '风险等级': task.verificationPolicy?.riskLevel ?? 'normal',
+    '风险升级原因': task.verificationPolicy?.riskReason ?? null,
+    '持续验证授权': task.verificationPolicy?.continuous ?? false,
     '需读取': task.context.filesToRead,
     '加载项目经验数量': task.context.experiences?.length
       ?? task.context.experienceCandidates?.length
@@ -562,8 +811,19 @@ function compactDelivery(result) {
     '验证状态': statusText(result.delivery.checkStatus),
     '验证档位': profileText(result.delivery.checkProfile),
     '验证耗时毫秒': result.delivery.checkDurationMs,
+    '验证证据复用': result.delivery.checkReused,
+    '复用交付次数': result.delivery.reusedFromDelivery,
+    '验证计划可缓存': result.delivery.planCacheable,
+    '验证输入周期': result.delivery.verificationCycle,
+    '验证输入变化': result.delivery.inputChange,
     '修改文件数量': result.delivery.changedFiles.length,
     '交付证据指纹': result.delivery.evidence?.fingerprint ?? null,
+    '验收证据说明': result.delivery.evidenceSummary,
+    '未验证项': result.delivery.unverifiedItems,
+    '高风险升级原因': result.delivery.upgradeReasons,
+    '风险提示': result.delivery.riskWarnings,
+    '验证升级说明': result.delivery.upgradeReason,
+    '验证失败原因': result.delivery.failure,
     '残留风险': result.delivery.residualRisk
   };
 }
@@ -622,9 +882,9 @@ function chineseUsage(report) {
 
 function help() {
   console.log(`轻量任务入口：
-  node ./40-脚本/task.mjs 准备 --cwd <项目路径> --intent <任务摘要> [--profile 轻量|标准|完整]
+  node ./40-脚本/task.mjs 准备 --cwd <项目路径> --intent <任务摘要> [--profile 轻量|标准|完整|发布]
   node ./40-脚本/task.mjs 阶段 --task-id <编号> --name 需求理解|加载能力|编码
-  node ./40-脚本/task.mjs 交付 --task-id <编号> [--profile 轻量|标准|完整] [--note <说明>] [--risk <风险>]
+  node ./40-脚本/task.mjs 交付 --task-id <编号> --evidence <验收证据> [--profile 轻量|标准|完整|发布] [--note <说明>] [--risk <风险>]
   node ./40-脚本/task.mjs 验收 --task-id <编号> --decision 通过|退回 [--note <说明>]
   node ./40-脚本/task.mjs 查看 --task-id <编号>
   node ./40-脚本/task.mjs 列表
@@ -632,7 +892,13 @@ function help() {
   node ./40-脚本/task.mjs 减重
   node ./40-脚本/task.mjs 取消 --task-id <编号> [--note <原因>]
 
-准备时可追加 --acceptance <验收要求> 和 --scope <授权路径>；授权路径必须位于项目仓库内。
+准备时可追加 --acceptance <验收要求>、--scope <授权路径>、--verification-budget-seconds <秒数>、
+--risk-level normal|high 和 --risk-reason <升级原因>；授权路径必须位于项目仓库内。
+普通任务对每个稳定输入版本使用五分钟验证预算。只有全部检查明确声明 cacheable
+且 sideEffect 为 none 时才复用成功证据；环境、依赖、服务、测试数据或浏览器状态真实变化时，使用
+--input-change <类型> --input-change-reason <原因> 建立新验证周期。失败验证只允许通过
+--diagnostic-retry --retry-reason <原因> 诊断性重试一次。用户明确授权持续处理时可追加
+--continue-verification --continuation-note <用户授权说明>。
 形成项目经验时，交付命令必须同时提供 --knowledge-experience、--knowledge-trigger、--knowledge-root-cause、--knowledge-action、--knowledge-verification、--knowledge-boundary 和 --knowledge-keywords；用户验收后经验写入对应项目仓库。
 
 说明：阶段计时是任务边界时间，不声称能测量模型内部思考。未标记的阶段保持未记录。`);
@@ -663,6 +929,15 @@ try {
       authorizedScope,
       cwd: taskCwd,
       checkProfile: profile(args.profile),
+      verificationBudgetMs: positiveNumber(
+        args['verification-budget-seconds'],
+        '普通任务验证预算',
+        300
+      ) * 1000,
+      riskLevel: args['risk-level'] ?? 'normal',
+      riskReason: args['risk-reason'],
+      continuousVerification: args['continue-verification'] === true,
+      continuationNote: args['continuation-note'],
       context,
       baseline: baselineSnapshot(context.context.gitRoot),
       contextLookupMs: Date.now() - contextStartedAt,
@@ -679,22 +954,61 @@ try {
     if (args['skip-checks'] && !args.risk) {
       throw new Error('跳过自动验证时必须通过 --risk 说明原因和残留风险');
     }
+    if (args['skip-checks'] && commaList(args.unverified).length === 0) {
+      throw new Error('跳过自动验证时必须通过 --unverified 明确未验证项');
+    }
+    const evidenceSummary = required('evidence');
     const current = showTask({
       stateRoot: args['state-root'],
       taskId: required('task-id')
     }).task;
     const requestedProfile = profile(args.profile ?? current.checkProfile);
-    const namingCheck = validateIncrementalNaming(current);
-    const check = runChecks(current, requestedProfile);
-    check.results.unshift(namingCheck);
+    const evidenceBeforeChecks = taskEvidence(current);
+    assertEvidenceWithinScope(current, evidenceBeforeChecks);
+    const upgradeReasons = highRiskReasons(current, evidenceBeforeChecks);
+    const warnings = riskWarnings(current);
+    const upgradeReason = args['upgrade-reason'] === true ? null : args['upgrade-reason'] ?? null;
+    if (upgradeReasons.length > 0 && !upgradeReason && !current.verificationPolicy?.riskReason) {
+      throw new Error('当前任务命中高风险验证条件：' + upgradeReasons.join('、')
+        + '；必须通过 --upgrade-reason 说明为什么升级验证');
+    }
+    if (upgradeReasons.length > 0 && requestedProfile === 'fast') {
+      throw new Error('高风险任务至少需要标准验证档位；请使用 --profile 标准、完整或发布');
+    }
+    const check = runChecks(current, requestedProfile, evidenceBeforeChecks, { upgradeReasons });
+    if (!check.reused) {
+      check.results.unshift(validateIncrementalNaming(current));
+    }
     const evidence = taskEvidence(current);
     assertEvidenceWithinScope(current, evidence);
+    if (!check.reused
+      && check.status === 'passed'
+      && evidence?.fingerprint !== evidenceBeforeChecks?.fingerprint) {
+      check.status = 'unavailable';
+      check.failure = '自动验证改变了任务输入，原验证证据已经失效；必须基于新输入重新验证';
+    }
     const result = recordDelivery({
       stateRoot: args['state-root'],
       taskId: current.taskId,
       check,
       changedFiles: evidence ? evidence.files.map((item) => item.path) : check.changedFiles,
       evidence,
+      verificationFingerprint: check.verificationFingerprint,
+      verificationBaseFingerprint: check.verificationBaseFingerprint,
+      verificationCycle: check.verificationCycle,
+      planFingerprint: check.planFingerprint,
+      planCacheable: check.planCacheable,
+      checkReused: check.reused === true,
+      reusedFromDelivery: check.reusedFromDelivery,
+      inputChange: check.inputChange,
+      diagnosticRetry: check.diagnosticRetry === true,
+      retryReason: check.retryReason,
+      upgradeReasons,
+      riskWarnings: warnings,
+      upgradeReason: upgradeReason ?? current.verificationPolicy?.riskReason,
+      stopReason: check.stopReason,
+      evidenceSummary,
+      unverifiedItems: commaList(args.unverified),
       note: args.note,
       residualRisk: args.risk,
       knowledgeExperience: args['knowledge-experience'],
@@ -706,7 +1020,7 @@ try {
       knowledgeKeywords: commaList(args['knowledge-keywords'])
     });
     print(compactDelivery(result));
-    if (check.status === 'failed') {
+    if (['failed', 'unavailable'].includes(check.status)) {
       process.exitCode = 1;
     }
   } else if (action === '验收') {

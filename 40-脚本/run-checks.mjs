@@ -25,6 +25,7 @@ function manifestChecks(manifest, source) {
       || typeof check.command !== 'string'
       || !Array.isArray(check.args)
       || check.args.some((item) => typeof item !== 'string')
+      || (check.cacheable !== undefined && typeof check.cacheable !== 'boolean')
       || (check.profiles !== undefined
         && (!Array.isArray(check.profiles)
           || check.profiles.some((item) => !PROFILES.has(item))))) {
@@ -38,6 +39,9 @@ function manifestChecks(manifest, source) {
     if (!['none', 'workspace', 'external'].includes(sideEffect)) {
       throw new Error(check.name + ' 的副作用声明无效');
     }
+    if (check.cacheable === true && sideEffect !== 'none') {
+      throw new Error(check.name + ' 只有无副作用检查才能声明 cacheable');
+    }
     const name = check.name.toLowerCase();
     const inferredProfiles = /text|integrity|format|spell/.test(name)
       ? ['fast', 'standard', 'full', 'release']
@@ -50,6 +54,7 @@ function manifestChecks(manifest, source) {
       args: check.args,
       profiles: check.profiles ?? inferredProfiles,
       sideEffect,
+      cacheable: check.cacheable === true,
       source
     };
   });
@@ -67,18 +72,46 @@ function packageChecks(root) {
       name,
       command: manager,
       args: manager === 'npm' ? ['run', name] : [name],
-      profiles: name === 'test'
-        ? ['standard', 'full', 'release']
-        : ['full', 'release'],
+      profiles: ['typecheck', 'lint'].includes(name)
+        ? ['fast', 'standard', 'full', 'release']
+        : name === 'test'
+          ? ['standard', 'full', 'release']
+          : ['full', 'release'],
       sideEffect: 'workspace',
+      cacheable: false,
       source: 'package.json'
     }));
 }
 
-function mergeChecks(templateChecks, projectChecks) {
-  const merged = new Map(templateChecks.map((check) => [check.name, check]));
-  for (const check of projectChecks) {
-    merged.set(check.name, check);
+function checkRole(check) {
+  const name = check.name.toLowerCase();
+  if (/type[-_ ]?check/.test(name)) {
+    return 'typecheck';
+  }
+  if (/(^|[-_ ])lint($|[-_ ])/.test(name)) {
+    return 'lint';
+  }
+  if (/tests?|specs?/.test(name)) {
+    return 'test';
+  }
+  if (/(^|[-_ ])build($|[-_ ])/.test(name)) {
+    return 'build';
+  }
+  return null;
+}
+
+function mergeChecks(ecosystemChecks, templateChecks, projectChecks) {
+  const declaredChecks = [...templateChecks, ...projectChecks];
+  const declaredRoles = new Set(declaredChecks.map(checkRole).filter(Boolean));
+  const merged = new Map();
+  for (const checks of [
+    ecosystemChecks.filter((check) => !declaredRoles.has(checkRole(check))),
+    templateChecks,
+    projectChecks
+  ]) {
+    for (const check of checks) {
+      merged.set(check.name, check);
+    }
   }
   return [...merged.values()];
 }
@@ -94,20 +127,19 @@ function discover(context, root) {
   const templateChecks = templateManifestPath
     ? manifestChecks(readJson(templateManifestPath), templateManifestPath)
     : [];
-  let checks = mergeChecks(templateChecks, projectChecks);
-  if (checks.length === 0) {
-    checks = packageChecks(root);
-  }
-  if (checks.length === 0 && fs.existsSync(path.join(root, 'mvnw.cmd'))) {
-    checks = [{
+  const ecosystemChecks = packageChecks(root);
+  if (fs.existsSync(path.join(root, 'mvnw.cmd'))) {
+    ecosystemChecks.push({
       name: 'compile',
       command: path.join(root, 'mvnw.cmd'),
       args: ['-DskipTests', 'compile'],
       profiles: ['standard', 'full', 'release'],
       sideEffect: 'workspace',
+      cacheable: false,
       source: 'mvnw.cmd'
-    }];
+    });
   }
+  const checks = mergeChecks(ecosystemChecks, templateChecks, projectChecks);
   return checks.filter((check) => check.profiles.includes(profile));
 }
 

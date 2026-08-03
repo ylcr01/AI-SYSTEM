@@ -119,6 +119,7 @@ test('任务可从准备、阶段、交付走到用户验收', (t) => {
   });
   assert.equal(created.task.context.projectId, 'sample');
   assert.equal(created.task.context.templateId, 'web-template');
+  assert.equal(created.task.checkProfile, 'standard');
   assert.equal(created.task.acceptanceCriteria, '功能完成且目标检查通过');
   assert.equal(created.task.authorizedScope, 'D:\\project');
 
@@ -341,6 +342,26 @@ test('交付证据隔离原有和越界改动并阻止变化后的验收', (t) =
   ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
   assert.notEqual(unsafeSkip.status, 0);
   assert.match(unsafeSkip.stderr, /必须通过 --risk 说明原因/);
+  const missingUnverified = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--skip-checks',
+    '--evidence', '仅完成人工检查',
+    '--risk', '自动检查不可用'
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.notEqual(missingUnverified.status, 0);
+  assert.match(missingUnverified.stderr, /必须通过 --unverified 明确未验证项/);
+  const missingEvidence = spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量'
+  ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
+  assert.notEqual(missingEvidence.status, 0);
+  assert.match(missingEvidence.stderr, /缺少 --evidence/);
   const outsideFile = path.join(repository, 'outside.txt');
   fs.writeFileSync(outsideFile, 'outside scope\n');
   const outsideDelivery = spawnSync(process.execPath, [
@@ -349,6 +370,7 @@ test('交付证据隔离原有和越界改动并阻止变化后的验收', (t) =
     '--task-id', taskId,
     '--state-root', stateRoot,
     '--profile', '轻量',
+    '--evidence', '目标静态检查',
     '--risk', '无已知风险'
   ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
   assert.notEqual(outsideDelivery.status, 0);
@@ -363,6 +385,7 @@ test('交付证据隔离原有和越界改动并阻止变化后的验收', (t) =
     '--task-id', taskId,
     '--state-root', stateRoot,
     '--profile', '轻量',
+    '--evidence', '目标静态检查通过',
     '--risk', '无已知风险'
   ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
   assert.equal(deliver.status, 0, deliver.stderr);
@@ -431,6 +454,7 @@ test('命名检查只约束任务基线后新增的系统管理路径', (t) => {
     '--task-id', taskId,
     '--state-root', stateRoot,
     '--profile', '轻量',
+    '--evidence', '新增路径命名检查',
     '--risk', '无已知风险'
   ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
   assert.notEqual(invalidDelivery.status, 0);
@@ -447,6 +471,7 @@ test('命名检查只约束任务基线后新增的系统管理路径', (t) => {
     '--task-id', taskId,
     '--state-root', stateRoot,
     '--profile', '轻量',
+    '--evidence', '新增路径命名检查',
     '--risk', '无已知风险'
   ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
   assert.notEqual(hardRuleDelivery.status, 0);
@@ -464,6 +489,7 @@ test('命名检查只约束任务基线后新增的系统管理路径', (t) => {
     '--task-id', taskId,
     '--state-root', stateRoot,
     '--profile', '轻量',
+    '--evidence', '新增路径命名和目标检查通过',
     '--risk', '无已知风险'
   ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
   assert.equal(validDelivery.status, 0, validDelivery.stderr);
@@ -518,8 +544,396 @@ test('AI 工作区根目录对全部新增路径执行命名检查', (t) => {
     '--task-id', taskId,
     '--state-root', stateRoot,
     '--profile', '轻量',
+    '--evidence', '工作区新增路径命名检查',
     '--risk', '无已知风险'
   ], { cwd: SYSTEM_ROOT, encoding: 'utf8' });
   assert.notEqual(delivery.status, 0);
   assert.match(delivery.stderr, /bad_name\.md/);
+});
+
+function verificationRepository(t, checkArgs, options = {}) {
+  const workspace = tempState(t);
+  const repository = path.join(workspace, 'repository');
+  const stateRoot = path.join(workspace, 'state');
+  fs.mkdirSync(path.join(repository, '.ai'), { recursive: true });
+  fs.writeFileSync(path.join(repository, '.ai', 'checks.json'), JSON.stringify({
+    checks: [{
+      name: 'target-check',
+      command: 'node',
+      args: checkArgs,
+      profiles: ['fast', 'standard', 'full'],
+      sideEffect: 'none',
+      cacheable: options.cacheable ?? true
+    }]
+  }));
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'baseline\n');
+  assert.equal(spawnSync('git', ['init', repository], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'config', 'user.email', 'test@example.com'
+  ], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'config', 'user.name', 'Light Test'
+  ], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repository, 'add', '.'], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', [
+    '-C', repository, 'commit', '-m', 'baseline'
+  ], { encoding: 'utf8' }).status, 0);
+  return { repository, stateRoot };
+}
+
+function runTask(args, options = {}) {
+  return spawnSync(process.execPath, [
+    path.join(SYSTEM_ROOT, '40-脚本', 'task.mjs'),
+    ...args
+  ], {
+    cwd: SYSTEM_ROOT,
+    encoding: 'utf8',
+    env: { ...process.env, ...(options.env ?? {}) }
+  });
+}
+
+test('未指定档位时普通任务默认使用标准验证', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, ['-e', 'process.exit(0)']);
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '修改普通功能',
+    '--state-root', stateRoot,
+    '--scope', repository
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'changed\n');
+
+  const delivery = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--evidence', '标准目标检查通过'
+  ]);
+  assert.equal(delivery.status, 0, delivery.stderr);
+  assert.equal(JSON.parse(delivery.stdout)['验证档位'], '标准');
+});
+
+test('相同输入复用通过的验证证据', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, ['-e', 'process.exit(0)']);
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '修改普通功能',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '轻量'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'changed\n');
+
+  const first = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '目标检查通过'
+  ]);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout)['验证证据复用'], false);
+
+  const second = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '复用未失效的目标检查'
+  ]);
+  assert.equal(second.status, 0, second.stderr);
+  const delivery = JSON.parse(second.stdout);
+  assert.equal(delivery['验证证据复用'], true);
+  assert.equal(delivery['复用交付次数'], 1);
+  assert.equal(delivery['验证耗时毫秒'], 0);
+});
+
+test('未声明可缓存的检查不会复用通过结果', (t) => {
+  const { repository, stateRoot } = verificationRepository(
+    t,
+    ['-e', 'process.exit(0)'],
+    { cacheable: false }
+  );
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '修改普通功能',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '轻量'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'changed\n');
+  const deliveryArgs = [
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '目标检查通过'
+  ];
+  assert.equal(runTask(deliveryArgs).status, 0);
+  const second = runTask(deliveryArgs);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(JSON.parse(second.stdout)['验证证据复用'], false);
+});
+
+test('自动检查改变任务输入后原证据立即失效', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, [
+    '-e', "require('node:fs').writeFileSync('target.txt', 'check changed\\n')"
+  ]);
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '修改普通功能',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '轻量'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'user changed\n');
+
+  const delivery = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '目标检查'
+  ]);
+  assert.notEqual(delivery.status, 0);
+  const output = JSON.parse(delivery.stdout);
+  assert.equal(output['验证状态'], '不可用');
+  assert.match(output['验证失败原因'], /自动验证改变了任务输入/);
+});
+
+test('环境输入真实变化后允许形成新的稳定验证证据', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, [
+    '-e', "process.exit(process.env.TEST_SERVICE_READY === '1' ? 0 : 1)"
+  ], { cacheable: false });
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '验证服务集成',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '轻量'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'changed\n');
+  const deliveryArgs = [
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '服务集成检查'
+  ];
+  const failed = runTask(deliveryArgs, { env: { TEST_SERVICE_READY: '0' } });
+  assert.notEqual(failed.status, 0);
+
+  const blocked = runTask(deliveryArgs, { env: { TEST_SERVICE_READY: '1' } });
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /禁止重复运行失败检查/);
+
+  const verified = runTask([
+    ...deliveryArgs,
+    '--input-change', 'environment',
+    '--input-change-reason', '测试服务已经启动并完成健康检查'
+  ], { env: { TEST_SERVICE_READY: '1' } });
+  assert.equal(verified.status, 0, verified.stderr);
+  const output = JSON.parse(verified.stdout);
+  assert.equal(output['验证状态'], '通过');
+  assert.equal(output['验证输入变化'].type, 'environment');
+});
+
+test('相同输入的失败检查只允许一次诊断性重试', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, ['-e', 'process.exit(1)']);
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '修复普通功能',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '轻量'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'changed\n');
+  const deliveryArgs = [
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '目标检查'
+  ];
+
+  const first = runTask(deliveryArgs);
+  assert.notEqual(first.status, 0);
+  const blocked = runTask(deliveryArgs);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /禁止重复运行失败检查/);
+
+  const diagnostic = runTask([
+    ...deliveryArgs,
+    '--diagnostic-retry',
+    '--retry-reason', '确认是否为偶发失败'
+  ]);
+  assert.notEqual(diagnostic.status, 0);
+  const blockedAgain = runTask([
+    ...deliveryArgs,
+    '--diagnostic-retry',
+    '--retry-reason', '再次确认'
+  ]);
+  assert.notEqual(blockedAgain.status, 0);
+  assert.match(blockedAgain.stderr, /已经使用过一次诊断性重试/);
+});
+
+test('普通任务达到验证预算后停止并报告', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, [
+    '-e', 'setTimeout(() => process.exit(0), 500)'
+  ]);
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '修改普通功能',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '轻量',
+    '--verification-budget-seconds', '0.05'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'changed\n');
+
+  const delivery = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '目标检查'
+  ]);
+  assert.notEqual(delivery.status, 0);
+  const output = JSON.parse(delivery.stdout);
+  assert.equal(output['验证状态'], '不可用');
+  assert.match(output['验证失败原因'], /验证达到预算/);
+  const waiting = runTask([
+    '查看',
+    '--task-id', taskId,
+    '--state-root', stateRoot
+  ]);
+  assert.equal(JSON.parse(waiting.stdout)['状态'], '等待用户决定');
+
+  const continued = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--continue-verification',
+    '--continuation-note', '用户明确要求自行判断并继续',
+    '--evidence', '用户授权后完成目标检查'
+  ]);
+  assert.equal(continued.status, 0, continued.stderr);
+  assert.equal(JSON.parse(continued.stdout)['验证状态'], '通过');
+});
+
+test('完整验证档位不会把普通任务升级为高风险', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, [
+    '-e', 'setTimeout(() => process.exit(0), 500)'
+  ]);
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '完整验证普通功能',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '完整',
+    '--verification-budget-seconds', '0.05'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'changed\n');
+
+  const delivery = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '完整',
+    '--evidence', '完整目标检查'
+  ]);
+  assert.notEqual(delivery.status, 0);
+  const output = JSON.parse(delivery.stdout);
+  assert.deepEqual(output['高风险升级原因'], []);
+  assert.equal(output['验证状态'], '不可用');
+  assert.match(output['验证失败原因'], /验证达到预算/);
+});
+
+test('任务文本中的风险关键词只提示而不强制升级', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, ['-e', 'process.exit(0)']);
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '修改权限帮助文档',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '轻量'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.writeFileSync(path.join(repository, 'target.txt'), 'documentation changed\n');
+
+  const delivery = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '帮助文档目标检查通过'
+  ]);
+  assert.equal(delivery.status, 0, delivery.stderr);
+  const output = JSON.parse(delivery.stdout);
+  assert.deepEqual(output['高风险升级原因'], []);
+  assert.ok(output['风险提示'].some((item) => item.includes('权限或安全')));
+});
+
+test('命中高风险条件时必须说明升级原因', (t) => {
+  const { repository, stateRoot } = verificationRepository(t, ['-e', 'process.exit(0)']);
+  const prepare = runTask([
+    '准备',
+    '--cwd', repository,
+    '--intent', '修改权限校验',
+    '--state-root', stateRoot,
+    '--scope', repository,
+    '--profile', '轻量'
+  ]);
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const taskId = JSON.parse(prepare.stdout)['任务编号'];
+  fs.mkdirSync(path.join(repository, 'auth'));
+  fs.writeFileSync(path.join(repository, 'auth', 'permission.txt'), 'changed\n');
+
+  const missingReason = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '轻量',
+    '--evidence', '权限路径检查'
+  ]);
+  assert.notEqual(missingReason.status, 0);
+  assert.match(missingReason.stderr, /必须通过 --upgrade-reason/);
+
+  const delivery = runTask([
+    '交付',
+    '--task-id', taskId,
+    '--state-root', stateRoot,
+    '--profile', '完整',
+    '--upgrade-reason', '权限修改需要增加相关验证',
+    '--evidence', '权限路径检查通过'
+  ]);
+  assert.equal(delivery.status, 0, delivery.stderr);
+  assert.ok(JSON.parse(delivery.stdout)['高风险升级原因']
+    .some((reason) => reason.includes('权限或安全')));
 });

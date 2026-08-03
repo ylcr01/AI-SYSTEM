@@ -327,21 +327,45 @@ export function createTaskRecord(options = {}) {
   const paths = statePaths(options.stateRoot);
   const startedAt = iso(options.startedAt ?? new Date());
   const preparedAt = iso(options.preparedAt ?? new Date());
+  const verificationBudgetMs = Number(options.verificationBudgetMs ?? 300000);
+  if (!Number.isFinite(verificationBudgetMs) || verificationBudgetMs <= 0) {
+    throw new Error('普通任务验证预算必须是大于零的毫秒数');
+  }
+  const riskLevel = String(options.riskLevel ?? 'normal');
+  if (!['normal', 'high'].includes(riskLevel)) {
+    throw new Error('任务风险等级只能是 normal 或 high');
+  }
+  const riskReason = optionalText(options.riskReason);
+  if (riskLevel === 'high' && !riskReason) {
+    throw new Error('高风险任务必须说明升级原因');
+  }
+  const continuousVerification = options.continuousVerification === true;
+  const continuationNote = optionalText(options.continuationNote);
+  if (continuousVerification && !continuationNote) {
+    throw new Error('持续验证授权必须记录用户授权说明');
+  }
   const task = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     taskId: options.taskId ?? createTaskId(new Date(preparedAt)),
     status: '进行中',
     summary: requiredText(options.summary, '任务摘要'),
     acceptanceCriteria: optionalText(options.acceptanceCriteria),
     authorizedScope: optionalText(options.authorizedScope),
     cwd: path.resolve(options.cwd ?? process.cwd()),
-    checkProfile: String(options.checkProfile ?? 'light'),
+    checkProfile: String(options.checkProfile ?? 'standard'),
     startedAt,
     preparedAt,
     deliveredAt: null,
     finishedAt: null,
     context: compactContext(options.context),
     baseline: compactBaseline(options.baseline),
+    verificationPolicy: {
+      budgetMs: Math.round(verificationBudgetMs),
+      riskLevel,
+      riskReason,
+      continuous: continuousVerification,
+      continuationNote
+    },
     contextLookupMs: Math.max(0, Number(options.contextLookupMs ?? 0)),
     currentStage: { name: '需求理解', startedAt },
     stages: [],
@@ -406,6 +430,38 @@ export function recordDelivery(options = {}) {
       ? evidence.files.map((item) => item.path)
       : Array.isArray(options.changedFiles) ? options.changedFiles : [],
     evidence,
+    verificationFingerprint: optionalText(options.verificationFingerprint),
+    verificationBaseFingerprint: optionalText(options.verificationBaseFingerprint),
+    verificationCycle: Number.isInteger(options.verificationCycle)
+      ? options.verificationCycle
+      : null,
+    planFingerprint: optionalText(options.planFingerprint),
+    planCacheable: options.planCacheable === true,
+    checkReused: options.checkReused === true,
+    reusedFromDelivery: Number.isInteger(options.reusedFromDelivery)
+      ? options.reusedFromDelivery
+      : null,
+    inputChange: options.inputChange
+      ? {
+        type: requiredText(options.inputChange.type, '验证输入变化类型', 100),
+        reason: requiredText(options.inputChange.reason, '验证输入变化原因', 500)
+      }
+      : null,
+    diagnosticRetry: options.diagnosticRetry === true,
+    retryReason: optionalText(options.retryReason),
+    upgradeReasons: Array.isArray(options.upgradeReasons)
+      ? options.upgradeReasons.map((item) => requiredText(item, '高风险触发原因', 500))
+      : [],
+    riskWarnings: Array.isArray(options.riskWarnings)
+      ? options.riskWarnings.map((item) => requiredText(item, '风险提示', 500))
+      : [],
+    upgradeReason: optionalText(options.upgradeReason),
+    evidenceSummary: optionalText(options.evidenceSummary),
+    unverifiedItems: Array.isArray(options.unverifiedItems)
+      ? options.unverifiedItems.map((item) => requiredText(item, '未验证项', 500))
+      : [],
+    failure: optionalText(check.failure),
+    stopReason: optionalText(options.stopReason, 100),
     note: optionalText(options.note),
     residualRisk: optionalText(options.residualRisk),
     knowledgeExperience: null
@@ -417,7 +473,10 @@ export function recordDelivery(options = {}) {
   task.resultNote = delivery.note;
   task.residualRisk = delivery.residualRisk;
   task.knowledgeExperience = delivery.knowledgeExperience;
-  if (checkStatus === 'failed' || checkStatus === 'unavailable') {
+  if (checkStatus === 'unavailable' && delivery.stopReason === 'budget') {
+    task.status = '等待用户决定';
+    task.currentStage = null;
+  } else if (checkStatus === 'failed' || checkStatus === 'unavailable') {
     task.status = '需要修改';
     task.reworkCount += 1;
     task.currentStage = { name: '编码', startedAt: checkFinishedAt };
@@ -575,6 +634,9 @@ export function usageReport(options = {}) {
       experienceCount += 1;
     }
     for (const delivery of task.deliveries ?? []) {
+      if (delivery.checkReused) {
+        continue;
+      }
       for (const check of delivery.checks ?? []) {
         const current = checks.get(check.name) ?? { selected: 0, failed: 0 };
         current.selected += 1;

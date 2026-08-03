@@ -282,8 +282,12 @@ if (!Array.isArray(manifest?.checks) || manifest.checks.length === 0) {
     if (typeof check?.name !== 'string'
       || typeof check?.command !== 'string'
       || !Array.isArray(check.args)
-      || !Array.isArray(check.profiles)) {
+      || !Array.isArray(check.profiles)
+      || (check.cacheable !== undefined && typeof check.cacheable !== 'boolean')) {
       addError('.ai/checks.json', 'checks[' + index + '] 结构无效');
+    }
+    if (check?.cacheable === true && check?.sideEffect !== 'none') {
+      addError('.ai/checks.json', 'checks[' + index + '] 只有无副作用检查才能声明 cacheable');
     }
     if (check?.command === 'node'
       && Array.isArray(check.args)

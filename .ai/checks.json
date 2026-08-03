@@ -12,7 +12,8 @@
         "full",
         "release"
       ],
-      "sideEffect": "none"
+      "sideEffect": "none",
+      "cacheable": false
     },
     {
       "name": "lightweight-core-tests",
@@ -30,7 +31,8 @@
         "full",
         "release"
       ],
-      "sideEffect": "none"
+      "sideEffect": "none",
+      "cacheable": false
     }
   ]
 }

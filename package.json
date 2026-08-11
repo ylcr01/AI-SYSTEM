@@ -1,17 +1,26 @@
 {
-  "name": "personal-ai-rd-os",
-  "version": "1.1.0",
+  "name": "personal-ai-rd-operating-system",
+  "version": "2.2.1",
   "private": true,
   "type": "module",
-  "description": "模板驱动、项目事实优先、能够验证和持续减重的个人 AI 研发控制中心",
+  "description": "面向强推理模型的轻量可信软件生产内核",
   "scripts": {
     "check": "node ./40-脚本/check-system.mjs",
-    "test": "node --test ./60-测试/light-context.test.mjs ./60-测试/light-task.test.mjs ./60-测试/light-checks.test.mjs ./60-测试/light-registry.test.mjs ./60-测试/light-system.test.mjs",
+    "entry": "node ./40-脚本/configure-model-entry.mjs",
+    "spec:map": "node ./40-脚本/spec-map.mjs",
+    "spec:check": "node ./40-脚本/spec-consistency.mjs",
+    "test:core": "node ./40-脚本/verify-system.mjs --profile tests --group core",
+    "test:integration": "node ./40-脚本/verify-system.mjs --profile tests --group integration",
+    "test:scenarios": "node ./40-脚本/verify-system.mjs --profile tests --group scenarios",
+    "test": "node ./40-脚本/verify-system.mjs --profile tests",
+    "test:baseline": "node ./40-脚本/verify-system.mjs --profile baseline",
+    "release:inventory": "node ./40-脚本/build-release-inventory.mjs",
     "context": "node ./40-脚本/build-context.mjs",
     "task": "node ./40-脚本/task.mjs",
     "checks": "node ./40-脚本/run-checks.mjs",
     "registry": "node ./40-脚本/manage-registry.mjs",
-    "rename-directory": "node ./40-脚本/rename-directory.mjs"
+    "validate:evidence": "node ./40-脚本/validate-evidence.mjs",
+    "verify:release": "node ./40-脚本/verify-system.mjs --profile release"
   },
   "engines": {
     "node": ">=20"

@@ -1,10 +1,9 @@
 {
-  "template.web-vben": "D:/00-AI研发工作区/02-AI工程模板库/01-web/web-admin-full",
-  "template.web-vben-lite": "D:/00-AI研发工作区/02-AI工程模板库/01-web/web-admin-lite",
-  "template.app-uniapp": "D:/00-AI研发工作区/02-AI工程模板库/04-app/app-full",
-  "template.app-uniapp-base": "D:/00-AI研发工作区/02-AI工程模板库/04-app/app-lite",
-  "template.server-ruoyi": "D:/00-AI研发工作区/02-AI工程模板库/02-server/server-ruoyi",
-  "project.example": "D:/projects/example",
-  "project.example.web": "D:/projects/example/web",
-  "project.example.server": "D:/projects/example/server"
+  "template.web-vben": "D:/templates/web-vben",
+  "template.web-vben-lite": "D:/templates/web-vben-lite",
+  "template.app-uniapp": "D:/templates/app-uniapp",
+  "template.app-uniapp-base": "D:/templates/app-uniapp-base",
+  "template.server-ruoyi": "D:/templates/server-ruoyi",
+  "project.vehicle-reservation": "D:/projects/vehicle-reservation",
+  "project.vehicle-reservation.web": "D:/projects/vehicle-reservation/web"
 }

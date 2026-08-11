@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 2,
+  "name": "AI研发操作系统",
+  "version": "2.2.1",
+  "packageType": "complete-source-code",
+  "entrypoints": {
+    "modelEntry": "40-脚本/configure-model-entry.mjs",
+    "task": "40-脚本/task.mjs",
+    "context": "40-脚本/build-context.mjs",
+    "specMap": "40-脚本/spec-map.mjs",
+    "specConsistency": "40-脚本/spec-consistency.mjs",
+    "checks": "40-脚本/run-checks.mjs",
+    "systemCheck": "40-脚本/check-system.mjs",
+    "releaseInventory": "40-脚本/build-release-inventory.mjs"
+  },
+  "requirements": {
+    "node": ">=20",
+    "externalDependencies": []
+  },
+  "status": "runnable-baseline",
+  "stabilityNote": "自动测试和技术验收通过；长期 stable 仍需 20～30 个真实项目任务验证。",
+  "verification": {
+    "baselineCommand": "node ./40-脚本/verify-system.mjs --profile baseline",
+    "fullCommand": "node ./40-脚本/verify-system.mjs --profile release",
+    "technicalGate": "passed",
+    "userAcceptance": "pending"
+  },
+  "sourceInventory": "运行 release 验证时生成到 80-运行记录/release/release-inventory.json，不作为源码维护"
+}

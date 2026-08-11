@@ -1,38 +1,79 @@
 {
+  "schemaVersion": 4,
+  "packageFallback": {
+    "mode": "none",
+    "scripts": []
+  },
   "checks": [
     {
-      "name": "system-static",
+      "name": "system-integrity",
       "command": "node",
       "args": [
         "40-脚本/check-system.mjs"
       ],
       "profiles": [
-        "fast",
+        "quick",
         "standard",
-        "full",
+        "controlled",
         "release"
       ],
+      "covers": [
+        "static",
+        "architecture",
+        "documentation"
+      ],
       "sideEffect": "none",
-      "cacheable": false
+      "estimatedCost": "very-low",
+      "timeoutMs": 30000,
+      "acceptanceMode": "none"
     },
     {
-      "name": "lightweight-core-tests",
+      "name": "core-tests",
       "command": "node",
       "args": [
-        "--test",
-        "60-测试/light-context.test.mjs",
-        "60-测试/light-task.test.mjs",
-        "60-测试/light-checks.test.mjs",
-        "60-测试/light-registry.test.mjs",
-        "60-测试/light-system.test.mjs"
+        "40-脚本/verify-system.mjs",
+        "--profile",
+        "tests",
+        "--group",
+        "core"
       ],
       "profiles": [
         "standard",
-        "full",
+        "controlled",
         "release"
       ],
+      "covers": [
+        "unit",
+        "behavior"
+      ],
       "sideEffect": "none",
-      "cacheable": false
+      "estimatedCost": "low",
+      "timeoutMs": 120000,
+      "acceptanceMode": "none"
+    },
+    {
+      "name": "integration-tests",
+      "command": "node",
+      "args": [
+        "40-脚本/verify-system.mjs",
+        "--profile",
+        "tests",
+        "--group",
+        "integration"
+      ],
+      "profiles": [
+        "controlled",
+        "release"
+      ],
+      "covers": [
+        "integration",
+        "behavior",
+        "negative-path"
+      ],
+      "sideEffect": "none",
+      "estimatedCost": "medium",
+      "timeoutMs": 180000,
+      "acceptanceMode": "none"
     }
   ]
 }
